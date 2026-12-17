@@ -89,8 +89,8 @@ Workers 与 Durable Objects 的免费额度足够自己人小范围使用。
 - 同一房间同一时间最多 1 个共享者，最多同时 4 个观看者；超限会收到明确错误。
 - 画面走 WebRTC P2P DataChannel，**不经过 Ptnook 服务器转发**：服务端 WebSocket 只负责房间内会话状态与 SDP/ICE 点对点信令，不接收、不存储、不写入聊天历史的任何 JPEG 帧。
 - 共享端用 `navigator.mediaDevices.getDisplayMedia({video:true})` 抓屏，不建立视频轨道；每秒把当前画面画到 canvas，缩放到最长边不超过 1280×720，压成 JPEG（质量 0.55、默认 1 fps），按 16KB 分片（8 字节头：frameId/chunkIndex/chunkCount）通过 DataChannel 发给每个观看者；每个观看者独立的 `RTCPeerConnection`，拥塞时只跳过该观看者当前帧。
-- 观看端只在点击【观看】后才创建 PeerConnection，只保留最新帧；停止观看或共享结束后会关闭连接、清理画面。
-- STUN 使用 Cloudflare（`stun:stun.cloudflare.com:3478`），**v1 不配置 TURN 中继**：严格 NAT/防火墙下可能连不上，观看端会显示连接失败/超时提示，而不是静默卡死。
+- 观看端只在点击【观看】后才创建 PeerConnection，只保留最新帧；支持在页面内拖动画面右下角调整大小、全屏观看、悬浮窗观看（优先使用 Document Picture-in-Picture API，不支持或打开失败时回退为页面内可拖拽、可调整大小的悬浮窗）；全屏/悬浮窗/停止观看均有明确按钮，停止共享或离开房间时一并清理播放窗口与全屏状态。
+- STUN 默认使用 Cloudflare（`stun:stun.cloudflare.com:3478`），可通过 `SCREEN_STUN_URLS` 替换为国内/自建 STUN；**v1 不配置 TURN 中继**：严格 NAT/防火墙下可能连不上，观看端会显示连接失败/超时提示，而不是静默卡死。
 - 画面无变化时跳过发送；共享端检测到 `track.muted`、`readyState` 异常、连续黑帧或长时间无变化时自动暂停并提示「源窗口可能已最小化」，观看端保留最后一帧并显示暂停状态。支持手动暂停/恢复。
 - **安全上下文要求**：浏览器抓屏只在 `https://` 或 `http://localhost` 下可用；局域网/公网访问必须通过 HTTPS/WSS 部署，否则【共享屏幕】会提示不支持/无法抓屏。
 
@@ -100,7 +100,9 @@ Workers 与 Durable Objects 的免费额度足够自己人小范围使用。
 2. 开两个独立浏览器窗口（普通窗口 + 无痕窗口，或两个不同浏览器 profile），进入同一个房间、用不同昵称。
 3. 窗口 A 点【共享屏幕】并选择屏幕/窗口/标签页；窗口 B 应看到「A 正在共享屏幕」和【观看】按钮，点击后出现画面；窗口 A 显示「1 人观看」。
 4. 在窗口 B 点【停止观看】，或窗口 A 点【停止共享】/关闭页面，另一端状态与观看人数应立即清理；窗口 A 还可暂停/恢复并观察窗口 B 的暂停提示。
-5. 打开浏览器 DevTools → Network → WS，确认只出现 `screen_*` 信令（`screen_start/watch/offer/answer/ice/state/stop/...`），没有大块 JPEG/二进制帧。
+5. 观看端试试画面右下角拖拽调整大小、【全屏】、【悬浮窗】（画中画窗口可拖拽/调大小，或页面内悬浮窗可拖拽/调整大小/关闭）；再点【停止观看】或悬浮窗【关闭】，确认播放窗口和全屏状态都清理。
+6. 观看端点击右上角【离开】房间：共享端应继续共享且观看人数减一，不应结束会话或显示错误提示；新观看者仍可进入并点击【观看】。
+7. 打开浏览器 DevTools → Network → WS，确认只出现 `screen_*` 信令（`screen_start/watch/offer/answer/ice/state/stop/...`），没有大块 JPEG/二进制帧。
 
 ### 信令协议（WebSocket，均为 JSON）
 
@@ -114,3 +116,37 @@ Workers 与 Durable Objects 的免费额度足够自己人小范围使用。
 - 被共享的单个窗口最小化时，部分浏览器只会给出黑帧或冻结帧，共享端会暂停发送并提示；观看端保留最后一帧。
 - 抓屏需要 HTTPS（`localhost` 除外）；本仓库只提供应用代码，不负责部署 TLS。
 - 只传视频画面，不传系统音频；不提供远程控制。
+
+### STUN 配置（国内 / 自托管）
+
+默认使用 `stun:stun.cloudflare.com:3478`。可用环境变量 `SCREEN_STUN_URLS` 覆盖（逗号或空白分隔，最多 6 个，仅接受 `stun:` / `stuns:`；非法值忽略，全部无效时回退默认）：
+
+    # 国内可访问的公共 STUN（示例，可用性与延迟请自行实测）
+    SCREEN_STUN_URLS=stun:stun.qq.com:3478,stun:stun.miwifi.com:3478
+    # 或自建 coturn 的 STUN 端口
+    SCREEN_STUN_URLS=stun:stun.example.com:3478
+
+- 本地开发：写入 `.dev.vars`（已 gitignore）或启动进程时传入环境变量。
+- Cloudflare 部署：`npx wrangler secret put SCREEN_STUN_URLS`（或写进 `wrangler.toml` 的 `[vars]`）。
+- Docker 自托管：`docker run -e SCREEN_STUN_URLS=...`，`docker-compose.yml` 已透传该变量。
+- 服务端在渲染页面时把配置校验后注入 `screenIceServers`，共享端和观看端创建 `RTCPeerConnection` 都使用它；前端 `public/screen.js` 里的 Cloudflare 配置仅作兜底。
+- 本配置**只配置 STUN**；v1 不配置 TURN 中继，P2P 失败时显示明确错误，不静默走服务器转发。
+
+## 部署架构确认与迁移评估（阿里云自托管）
+
+当前实现强依赖 Cloudflare 运行时，**不能只复制 `public/` 到普通静态服务器**：
+
+- Cloudflare 专有部分：`src/worker.js` 的 `cloudflare:workers` / `DurableObject` 基类、`WebSocketPair`、`ctx.acceptWebSocket()` + `webSocketMessage/Close/Error`（WebSocket hibernation）、`ctx.storage`（房间历史、桌游状态、图片账本、清理 alarm）与 `env.CHAT_ROOM.getByName()`；`wrangler.toml` 的 DO binding/migration、`wrangler dev/deploy`，以及测试用的 `@cloudflare/vitest-pool-workers` / miniflare。屏幕共享会话只存内存 + 共享者 WebSocket attachment（跨 hibernation，不写 storage）。
+- 非 Cloudflare 专有：浏览器端 WebRTC `RTCPeerConnection` / DataChannel / `getDisplayMedia` / 全屏 / Document PiP 都是标准 Web API；`src/messages.js`、`src/ddz.js`、`src/holdem.js`、`src/images.js` 为纯逻辑模块。
+
+数据面确认：
+
+- **经过 Cloudflare**：聊天文本、在线人数/进离房广播、斗地主/德州状态与操作、图片上传代理与图片读取（如配置 K-Vault）、屏幕共享的 `screen_*` 信令（状态/offer/answer/ICE/暂停/离开）。这些由 Worker/DO 的 HTTP 与 WebSocket 处理。
+- **不经过 Cloudflare**：屏幕帧 JPEG 分片只通过 host↔viewer 的 WebRTC DataChannel 点对点传输；服务端不接收、不转发、不保存任何帧，也不写入聊天历史。STUN 只用于 NAT 地址发现；v1 未配置 TURN，P2P 打不通时不会回退到云服务器中继，而是显示错误提示。
+
+后续迁移到阿里云自托管的分层与粗略成本/风险：
+
+1. **最小可用（内网/小范围）**：在 ECS 上直接运行仓库 Docker 镜像（workerd / wrangler dev），前面套 Caddy/Nginx 做 TLS 与 WSS，配置 `SCREEN_STUN_URLS`。改动集中在部署层，约 0.5–1 天。风险：wrangler dev 为单进程开发服务器，无优雅关机/多副本 HA，镜像含 devDependencies 偏大；适合内部或小团队，不建议直接承载公网大流量。
+2. **正式自托管（公网/中等规模）**：将 Worker + DO 改写为 Node.js（Fastify/ws）或 Go 服务，配合 Redis（房间状态、pub/sub、TTL、分布式锁；可选 Postgres 持久化）替换 `cloudflare:workers`/`DurableObject`/`WebSocketPair`/`ctx.acceptWebSocket`/`ctx.storage`/`alarm`；实现每房间 WebSocket fan-out、50 条历史窗口、桌游状态、图片账本与清理定时任务、屏幕共享会话/断线清理等价状态机；前端只需改配置注入/WSS 地址，WebRTC 逻辑基本不变。预计 1–2 人周（含测试、部署与灰度）；测试从 workers pool 换成 Node 测试 + 模拟 WS/Redis 或集成测试。
+3. **成本量级（国内节点，按量为例）**：2C2G ECS + 公网带宽/TLS 约 ¥100–300/月量级，Redis/数据库另计；若公网严格 NAT 场景需要 TURN，需另行部署 coturn 并承担中继带宽成本（v1 未包含 TURN）。当前 Cloudflare Workers/DO 主要消耗平台免费或低价额度。
+4. **主要风险/验收点**：多房间并发与房间内状态一致性、WS 断线重连与 hibernation 等价恢复、TLS/WSS（`getDisplayMedia` 需安全上下文）与国内域名/证书备案、自建 STUN/TURN 可用性与隐私、迁移后补充 Node 环境集成测试与多 viewer 压测。

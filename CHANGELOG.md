@@ -2,6 +2,23 @@
 
 本项目无既有 CHANGELOG，自本次起按版本记录功能变更。
 
+## 2026-12-17 — 屏幕共享修复、观看体验与 STUN 配置
+
+### 修复
+- 观看者点击右上角【离开】或停止观看不再中断共享：前端离开前主动发送 `screen_leave`（共享者才发 `screen_stop`），服务端幂等处理该消息与随后 WS 断开，只移除对应 viewer 并通知共享者关闭其 `RTCPeerConnection`；共享端 DataChannel 的正常关闭不再误报为全局错误提示。
+- 新增服务端回归测试：viewer 发 `screen_leave` 后立即断开，host 会话仍 active、sessionId 不变、新 viewer 可加入；只有 host 停止/断线才结束会话。
+
+### 观看体验
+- 观看区域支持右下角拖拽调整大小（默认 960px 宽 / 50vh 高，最大 100% × 75vh）。
+- 新增【全屏】按钮（`#screenview` 全屏显示且控制栏保留，再次点击退出）；`fullscreenchange` 同步按钮文案与状态。
+- 新增【悬浮窗】按钮：优先使用 Document Picture-in-Picture API（`window.documentPictureInPicture.requestWindow`），不支持或打开失败时回退为页面内可拖拽、可调整大小的 CSS 悬浮窗（带全屏/还原/关闭按钮）。
+- 停止共享、停止观看、离开房间、共享者断线时统一关闭画中画/悬浮窗、退出全屏并释放画面 URL。
+
+### 配置与文档
+- `SCREEN_STUN_URLS` 环境变量可配置 STUN（逗号/空白分隔，最多 6 个，仅接受 `stun:`/`stuns:`；非法值忽略并回退默认 Cloudflare STUN）；`src/screen.js` 新增 `normalizeStunUrls`，页面注入 `screenIceServers`，共享端与观看端统一使用。
+- `docker-compose.yml` / `docker/entrypoint.sh` 透传并写入 `SCREEN_STUN_URLS`。
+- README 新增 STUN 配置说明（国内公共 STUN / 自建 coturn 示例）与「部署架构确认与迁移评估（阿里云自托管）」；更新手动验证步骤。
+
 ## 2026-12-17 — P2P 截屏推送式屏幕共享
 
 ### 新增

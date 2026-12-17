@@ -9,6 +9,44 @@ export const SCREEN_RATE_WINDOW_MS = 10_000;
 export const SCREEN_RATE_MAX = 200;
 export const SCREEN_PAUSE_REASON_MAX = 80;
 
+// STUN 可在部署时通过 SCREEN_STUN_URLS 覆盖（逗号/空白分隔）；默认 Cloudflare STUN。
+// v1 只接受 stun:/stuns:，不配置 TURN 中继。
+export const DEFAULT_STUN_URLS = Object.freeze(["stun:stun.cloudflare.com:3478"]);
+export const SCREEN_STUN_MAX_URLS = 6;
+export const SCREEN_STUN_URL_MAX_CHARS = 256;
+
+function normalizeStunUrl(raw) {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (!s || s.length > SCREEN_STUN_URL_MAX_CHARS) return null;
+  if (!/^stuns?:/i.test(s)) return null;
+  if (/[\s"'`<>\\\u0000-\u001f\u007f]/.test(s)) return null;
+  const rest = s.slice(s.indexOf(":") + 1);
+  if (!rest || rest.startsWith("/")) return null;
+  return s;
+}
+
+export function normalizeStunUrls(raw, fallback = DEFAULT_STUN_URLS) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(/[\s,]+/)
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const url = normalizeStunUrl(item);
+    if (!url) continue;
+    const key = url.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(url);
+    if (out.length >= SCREEN_STUN_MAX_URLS) break;
+  }
+  if (out.length) return out;
+  return [...fallback].filter((s) => typeof s === "string" && s).slice(0, SCREEN_STUN_MAX_URLS);
+}
+
 // 客户端 -> 服务端允许的屏幕消息类型。服务端主动下发的 screen_hello / screen_state /
 // screen_viewer_joined / screen_viewer_left / screen_ended / screen_error 不接受客户端伪造。
 export const SCREEN_CLIENT_TYPES = new Set([

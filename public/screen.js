@@ -16,6 +16,7 @@ export const SCREEN_CONFIG = Object.freeze({
   blackPauseFrames: 3,
   stallPauseFrames: 12,
   connectTimeoutMs: 15000,
+  // 默认仅作兜底；页面会通过服务端注入的 screenIceServers（SCREEN_STUN_URLS）覆盖。
   iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
 });
 

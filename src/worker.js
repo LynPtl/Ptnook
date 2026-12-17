@@ -9,6 +9,7 @@ import {
   SCREEN_WIRE_MAX_CHARS,
   SCREEN_RATE_WINDOW_MS,
   SCREEN_RATE_MAX,
+  normalizeStunUrls,
   screenStateMsg,
 } from "./screen.js";
 // 注意：不再 import renderMd。前端经 /markdown.js 的 ES module import 引入，
@@ -1242,7 +1243,7 @@ export default {
       return stub.fetch(request);
     }
 
-    return new Response(renderPage(Boolean(env.KVAULT_BASE && env.KVAULT_TOKEN)), {
+    return new Response(renderPage(Boolean(env.KVAULT_BASE && env.KVAULT_TOKEN), normalizeStunUrls(env.SCREEN_STUN_URLS)), {
       headers: { "Content-Type": "text/html; charset=utf-8" },
     });
   },
@@ -1341,7 +1342,8 @@ async function handleImage(request, env, rawId) {
   });
 }
 
-function renderPage(imagesEnabled) {
+export function renderPage(imagesEnabled, stunUrls = ["stun:stun.cloudflare.com:3478"]) {
+  const iceServersJson = JSON.stringify(stunUrls.map((urls) => ({ urls }))).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="zh">
 <head>
@@ -1433,13 +1435,27 @@ function renderPage(imagesEnabled) {
   #screenbtns { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
   #screenbar button { padding: 5px 9px; font-size: 12px; }
   #screenview { display: none; background: #111; color: #fff; padding: 8px 12px; border-bottom: 1px solid #333; }
-  #screenviewhead { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 6px; }
+  #screenview:fullscreen { display: flex !important; flex-direction: column; width: 100vw; height: 100vh; padding: 12px; background: #000; }
+  #screenviewhead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 6px; }
+  #screenviewbtns { display: flex; flex-wrap: wrap; gap: 6px; }
   #screenviewhead button { padding: 4px 8px; font-size: 12px; background: #444; }
   #screenviewhead button:hover { background: #555; }
   #screenviewstatus { color: #ddd; }
   #screenviewstatus.err { color: #ff9b8f; }
-  #screenviewstage { display: flex; justify-content: center; align-items: center; background: #000; border-radius: 6px; min-height: 80px; max-height: 45vh; overflow: hidden; }
-  #screenframe { display: none; max-width: 100%; max-height: 45vh; }
+  #screenviewstage { display: flex; justify-content: center; align-items: center; background: #000; border: 1px solid #333; border-radius: 6px; width: min(100%, 960px); height: 50vh; min-width: 240px; min-height: 160px; max-width: 100%; max-height: 75vh; margin: 0 auto; overflow: hidden; resize: both; }
+  #screenframe { display: none; width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; }
+  #screenview:fullscreen #screenviewstage { flex: 1; width: 100%; height: auto; max-width: none; max-height: none; min-height: 0; resize: none; margin: 0; }
+  #screenview:fullscreen #screenframe { width: 100%; height: 100%; max-width: none; max-height: none; }
+  #screenviewhint { color: #aaa; font-size: 12px; margin-top: 4px; }
+  #screenview:fullscreen #screenviewhint { display: none; }
+  #screenfloatwin { display: none; position: fixed; right: 24px; top: 140px; width: 480px; height: 300px; min-width: 240px; min-height: 160px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); background: #111; color: #fff; border: 1px solid #555; border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.45); z-index: 9999; overflow: hidden; resize: both; flex-direction: column; }
+  #screenfloatwin.open { display: flex; }
+  #screenfloathead { display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: #222; cursor: move; user-select: none; font-size: 12px; flex: 0 0 auto; touch-action: none; }
+  #screenfloatstatus { margin-right: auto; color: #ddd; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #screenfloathead button { padding: 4px 8px; font-size: 12px; background: #444; }
+  #screenfloathead button:hover { background: #555; }
+  #screenfloatbody { flex: 1; min-height: 0; background: #000; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  #screenfloatimg { display: none; width: 100%; height: 100%; object-fit: contain; }
 </style>
 </head>
 <body>
@@ -1473,11 +1489,16 @@ function renderPage(imagesEnabled) {
     <div id="screenview">
       <div id="screenviewhead">
         <span id="screenviewstatus">正在连接共享端…</span>
-        <button id="screenviewstop" type="button">停止观看</button>
+        <span id="screenviewbtns">
+          <button id="screenfullscreen" type="button" title="全屏观看 / 退出全屏">全屏</button>
+          <button id="screenfloat" type="button" title="在画中画或可拖拽悬浮窗中观看">悬浮窗</button>
+          <button id="screenviewstop" type="button" title="停止观看并关闭画面">停止观看</button>
+        </span>
       </div>
       <div id="screenviewstage">
         <img id="screenframe" alt="屏幕共享画面">
       </div>
+      <div id="screenviewhint">拖动画面右下角可调整大小；全屏/悬浮窗可再次点击退出</div>
     </div>
     <div id="status"></div>
     <div id="messages"></div>
@@ -1510,6 +1531,8 @@ function renderPage(imagesEnabled) {
 let renderMd = null;
 // 图床未配置时整块粘贴上传逻辑不启用：粘贴走浏览器默认行为，不发任何请求。
 var imagesEnabled = ${imagesEnabled ? "true" : "false"};
+// 屏幕共享 ICE 配置由服务端按 SCREEN_STUN_URLS 注入；默认 Cloudflare STUN，可换成国内/自建 STUN。
+var screenIceServers = ${iceServersJson};
 try {
   ({ renderMd } = await import("/markdown.js"));
 } catch (err) {
@@ -1535,7 +1558,9 @@ try {
     lastHash: null, unchanged: 0, black: 0,
     paused: false, pauseKind: null, pauseReason: null,
     peers: {},
-    viewer: null
+    viewer: null,
+    pipWindow: null, pipImg: null, pipStatus: null,
+    floatWin: null, floatImg: null, floatStatus: null, floatDragCleanup: null
   };
   function inactiveScreenState() {
     return { type: "screen_state", active: false, sessionId: null, host: null, viewers: [], viewerCount: 0, paused: false, pauseReason: null, startedAt: null };
@@ -1587,6 +1612,12 @@ try {
   // 断开当前连接并清理，确保同一时刻只有一个活动连接
   function teardown() {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    // 离开房间前主动告知服务器：共享者结束共享，观看者只退出观看，不影响共享端和其他观看者。
+    var sid = currentScreenSessionId();
+    if (ws && ws.readyState === 1 && sid) {
+      if (screenShare.role === "host") sendScreen("screen_stop", { sessionId: sid });
+      else if (screenShare.role === "viewer") sendScreen("screen_leave", { sessionId: sid });
+    }
     cleanupScreenLocal();
     if (ws) {
       ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
@@ -1712,9 +1743,260 @@ try {
     if (extra) for (var k in extra) o[k] = extra[k];
     try { ws.send(JSON.stringify(o)); return true; } catch (_) { return false; }
   }
+  function rtcConfig() {
+    var servers = (typeof screenIceServers !== "undefined" && screenIceServers && screenIceServers.length)
+      ? screenIceServers
+      : (screenLib ? screenLib.SCREEN_CONFIG.iceServers : []);
+    return { iceServers: servers };
+  }
   function stopMediaStream(stream) {
     if (!stream) return;
     try { stream.getTracks().forEach(function (t) { try { t.stop(); } catch (_) {} }); } catch (_) {}
+  }
+  function viewerPlaybackStatusText() {
+    var v = screenShare.viewer;
+    if (!v) return "";
+    if (v.error) return v.error;
+    var st = screenShare.state;
+    if (st && st.active && st.paused) {
+      var r = st.pauseReason && st.pauseReason !== "已暂停发送" ? st.pauseReason : "";
+      return r ? "已暂停：" + r : "已暂停";
+    }
+    if (v.hasFrame) return "观看中";
+    return "连接中…";
+  }
+  function applyFrameToScreenImg(img) {
+    if (!img) return;
+    var v = screenShare.viewer;
+    var url = v && v.lastUrl;
+    if (!url) { img.style.display = "none"; return; }
+    if (img.getAttribute("src") !== url) img.src = url;
+    img.style.display = "block";
+  }
+  function updateScreenPlaybackUi() {
+    applyFrameToScreenImg($("screenframe"));
+    if (screenShare.pipImg) applyFrameToScreenImg(screenShare.pipImg);
+    if (screenShare.floatImg) applyFrameToScreenImg(screenShare.floatImg);
+    var floatBtn = $("screenfloat");
+    if (floatBtn) floatBtn.textContent = (screenShare.pipWindow || screenShare.floatWin) ? "退出悬浮窗" : "悬浮窗";
+    var fsBtn = $("screenfullscreen");
+    var view = $("screenview");
+    if (fsBtn) fsBtn.textContent = (view && document.fullscreenElement === view) ? "退出全屏" : "全屏";
+    var status = viewerPlaybackStatusText();
+    if (screenShare.pipStatus) screenShare.pipStatus.textContent = status || "观看中";
+    if (screenShare.floatStatus) screenShare.floatStatus.textContent = status || "观看中";
+  }
+  function onScreenPipPageHide() {
+    screenShare.pipWindow = null;
+    screenShare.pipImg = null;
+    screenShare.pipStatus = null;
+    renderScreenUi();
+  }
+  function closeScreenPip() {
+    var w = screenShare.pipWindow;
+    screenShare.pipWindow = null;
+    screenShare.pipImg = null;
+    screenShare.pipStatus = null;
+    if (w) {
+      try { w.removeEventListener("pagehide", onScreenPipPageHide); } catch (_) {}
+      try { w.close(); } catch (_) {}
+    }
+  }
+  function closeCssFloat() {
+    if (screenShare.floatDragCleanup) {
+      try { screenShare.floatDragCleanup(); } catch (_) {}
+      screenShare.floatDragCleanup = null;
+    }
+    var w = screenShare.floatWin;
+    screenShare.floatWin = null;
+    screenShare.floatImg = null;
+    screenShare.floatStatus = null;
+    if (w && w.parentNode) w.parentNode.removeChild(w);
+  }
+  function closeScreenPlaybackWindows() {
+    closeScreenPip();
+    closeCssFloat();
+    var view = $("screenview");
+    if (view && document.fullscreenElement === view && typeof document.exitFullscreen === "function") {
+      try {
+        var p = document.exitFullscreen();
+        if (p && p.catch) p.catch(function () {});
+      } catch (_) {}
+    }
+  }
+  function clearFullscreenError() {
+    if (screenShare.error && (screenShare.error.indexOf("无法进入全屏") === 0 || screenShare.error.indexOf("当前浏览器不支持全屏") === 0)) {
+      screenShare.error = "";
+    }
+  }
+  function requestScreenFullscreen() {
+    var view = $("screenview");
+    if (!view) return;
+    if (document.fullscreenElement === view) {
+      clearFullscreenError();
+      if (typeof document.exitFullscreen === "function") {
+        try {
+          var p = document.exitFullscreen();
+          if (p && p.catch) p.catch(function () {});
+        } catch (_) {}
+      }
+      return;
+    }
+    clearFullscreenError();
+    if (typeof view.requestFullscreen !== "function") {
+      screenShare.error = "当前浏览器不支持全屏观看";
+      renderScreenUi();
+      return;
+    }
+    try {
+      var req = view.requestFullscreen();
+      Promise.resolve(req).then(function () {
+        clearFullscreenError();
+        closeScreenPip();
+        closeCssFloat();
+        renderScreenUi();
+      }).catch(function (err) {
+        screenShare.error = "无法进入全屏：" + screenErrText(err);
+        renderScreenUi();
+      });
+    } catch (err) {
+      screenShare.error = "无法进入全屏：" + screenErrText(err);
+      renderScreenUi();
+    }
+  }
+  function openCssFloat() {
+    if (screenShare.floatWin || screenShare.role !== "viewer" || !screenShare.viewer) return;
+    closeScreenPip();
+    var w = document.createElement("div");
+    w.id = "screenfloatwin";
+    w.className = "open";
+    var head = document.createElement("div");
+    head.id = "screenfloathead";
+    var st = document.createElement("span");
+    st.id = "screenfloatstatus";
+    st.textContent = "观看中";
+    var fs = document.createElement("button");
+    fs.type = "button"; fs.textContent = "全屏"; fs.title = "全屏观看";
+    fs.onclick = function (ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); requestScreenFullscreen(); };
+    var back = document.createElement("button");
+    back.type = "button"; back.textContent = "还原"; back.title = "回到页面内观看";
+    back.onclick = function (ev) {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      closeCssFloat();
+      if (screenShare.localHint && screenShare.localHint.indexOf("画中画") !== -1) screenShare.localHint = "";
+      renderScreenUi();
+    };
+    var close = document.createElement("button");
+    close.type = "button"; close.textContent = "关闭"; close.title = "停止观看并关闭悬浮窗";
+    close.onclick = function (ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); stopWatching(); };
+    head.appendChild(st); head.appendChild(fs); head.appendChild(back); head.appendChild(close);
+    var body = document.createElement("div");
+    body.id = "screenfloatbody";
+    var img = document.createElement("img");
+    img.id = "screenfloatimg"; img.alt = "屏幕共享画面";
+    body.appendChild(img);
+    w.appendChild(head); w.appendChild(body);
+    document.body.appendChild(w);
+    screenShare.floatWin = w;
+    screenShare.floatImg = img;
+    screenShare.floatStatus = st;
+    var dragging = null;
+    function onPointerDown(ev) {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      if (ev.target && ev.target.tagName === "BUTTON") return;
+      var rect = w.getBoundingClientRect();
+      dragging = { dx: ev.clientX - rect.left, dy: ev.clientY - rect.top };
+      try { head.setPointerCapture(ev.pointerId); } catch (_) {}
+      if (ev.preventDefault) ev.preventDefault();
+    }
+    function onPointerMove(ev) {
+      if (!dragging) return;
+      var rect = w.getBoundingClientRect();
+      var maxX = Math.max(0, window.innerWidth - rect.width);
+      var maxY = Math.max(0, window.innerHeight - rect.height);
+      var x = Math.min(maxX, Math.max(0, ev.clientX - dragging.dx));
+      var y = Math.min(maxY, Math.max(0, ev.clientY - dragging.dy));
+      w.style.left = x + "px"; w.style.top = y + "px";
+      w.style.right = "auto"; w.style.bottom = "auto";
+    }
+    function onPointerUp(ev) {
+      dragging = null;
+      try { head.releasePointerCapture(ev.pointerId); } catch (_) {}
+    }
+    head.addEventListener("pointerdown", onPointerDown);
+    head.addEventListener("pointermove", onPointerMove);
+    head.addEventListener("pointerup", onPointerUp);
+    head.addEventListener("pointercancel", onPointerUp);
+    screenShare.floatDragCleanup = function () {
+      head.removeEventListener("pointerdown", onPointerDown);
+      head.removeEventListener("pointermove", onPointerMove);
+      head.removeEventListener("pointerup", onPointerUp);
+      head.removeEventListener("pointercancel", onPointerUp);
+    };
+    updateScreenPlaybackUi();
+  }
+  function openScreenDocumentPip() {
+    if (!window.documentPictureInPicture || typeof window.documentPictureInPicture.requestWindow !== "function") return false;
+    var request;
+    try { request = window.documentPictureInPicture.requestWindow({ width: 480, height: 300 }); }
+    catch (_) { return false; }
+    Promise.resolve(request).then(function (pipWin) {
+      if (screenShare.role !== "viewer" || !screenShare.viewer) { try { pipWin.close(); } catch (_) {} return; }
+      closeScreenPip();
+      closeCssFloat();
+      var doc = pipWin.document;
+      doc.title = "屏幕共享悬浮窗";
+      var style = doc.createElement("style");
+      style.textContent = "html,body{margin:0;height:100%;background:#000;color:#fff;font-family:-apple-system,system-ui,sans-serif;overflow:hidden}body{display:flex;flex-direction:column}.bar{display:flex;align-items:center;gap:6px;padding:6px 8px;background:#222;font-size:12px;flex:0 0 auto}.st{margin-right:auto;color:#ddd;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.bar button{border:0;border-radius:6px;padding:4px 8px;font-size:12px;background:#444;color:#fff;cursor:pointer}.bar button:hover{background:#555}.stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#000}img{width:100%;height:100%;object-fit:contain;display:none}";
+      doc.head.appendChild(style);
+      var bar = doc.createElement("div");
+      bar.className = "bar";
+      var st = doc.createElement("span");
+      st.className = "st";
+      st.textContent = "观看中";
+      var back = doc.createElement("button");
+      back.type = "button"; back.textContent = "退出悬浮";
+      back.onclick = function () { closeScreenPip(); renderScreenUi(); };
+      var stop = doc.createElement("button");
+      stop.type = "button"; stop.textContent = "停止观看";
+      stop.onclick = function () { stopWatching(); };
+      bar.appendChild(st); bar.appendChild(back); bar.appendChild(stop);
+      doc.body.appendChild(bar);
+      var stage = doc.createElement("div");
+      stage.className = "stage";
+      var img = doc.createElement("img");
+      img.alt = "屏幕共享画面";
+      stage.appendChild(img);
+      doc.body.appendChild(stage);
+      screenShare.pipWindow = pipWin;
+      screenShare.pipImg = img;
+      screenShare.pipStatus = st;
+      pipWin.addEventListener("pagehide", onScreenPipPageHide);
+      screenShare.localHint = "";
+      updateScreenPlaybackUi();
+      renderScreenUi();
+    }).catch(function () {
+      if (screenShare.role !== "viewer" || !screenShare.viewer) return;
+      openCssFloat();
+      screenShare.localHint = "无法打开画中画悬浮窗，已切换为页面内悬浮窗（可拖拽、可调整大小）";
+      renderScreenUi();
+    });
+    return true;
+  }
+  function toggleScreenFloat() {
+    if (screenShare.role !== "viewer" || !screenShare.viewer) return;
+    if (screenShare.pipWindow) { closeScreenPip(); renderScreenUi(); return; }
+    if (screenShare.floatWin) {
+      closeCssFloat();
+      if (screenShare.localHint && screenShare.localHint.indexOf("画中画") !== -1) screenShare.localHint = "";
+      renderScreenUi();
+      return;
+    }
+    screenShare.error = "";
+    if (openScreenDocumentPip()) return;
+    openCssFloat();
+    screenShare.localHint = "当前浏览器不支持画中画悬浮窗，已打开可拖拽、可调整大小的页面内悬浮窗";
+    renderScreenUi();
   }
   function renderScreenUi() {
     var st = screenShare.state;
@@ -1767,7 +2049,11 @@ try {
       $("screenviewstatus").className = vErr ? "err" : "";
     } else {
       $("screenview").style.display = "none";
+      if (screenShare.pipWindow || screenShare.floatWin || document.fullscreenElement === $("screenview")) {
+        closeScreenPlaybackWindows();
+      }
     }
+    updateScreenPlaybackUi();
   }
   function resetHostFrameState() {
     screenShare.frameId = 0;
@@ -1824,6 +2110,7 @@ try {
     screenShare.shareStarting = false;
   }
   function cleanupViewer() {
+    closeScreenPlaybackWindows();
     var v = screenShare.viewer;
     if (!v) return;
     screenShare.viewer = null;
@@ -2080,7 +2367,7 @@ try {
     if (screenShare.peers[viewerPeerId]) closeHostPeer(viewerPeerId);
     var pc;
     try {
-      pc = new window.RTCPeerConnection({ iceServers: screenLib.SCREEN_CONFIG.iceServers });
+      pc = new window.RTCPeerConnection(rtcConfig());
     } catch (err) {
       screenShare.localHint = "创建 WebRTC 连接失败：" + screenErrText(err);
       renderScreenUi();
@@ -2098,16 +2385,16 @@ try {
       screenShare.black = 0;
       if (!screenShare.paused) captureTick();
     };
+    // viewer 点击停止观看/离开房间时，DataChannel 可能先于 screen_viewer_left 到达而关闭；
+    // 这是预期内的单 viewer 离开，只关闭对应 PeerConnection，不打断共享端抓屏和其他 viewer。
     dc.onclose = function () {
       if (screenShare.peers[viewerPeerId] !== peer) return;
       closeHostPeer(viewerPeerId);
-      screenShare.localHint = "与观看者的数据通道已断开";
       renderScreenUi();
     };
     dc.onerror = function () {
       if (screenShare.peers[viewerPeerId] !== peer) return;
       closeHostPeer(viewerPeerId);
-      screenShare.localHint = "与观看者的数据通道出错";
       renderScreenUi();
     };
     pc.onicecandidate = function (e) {
@@ -2161,6 +2448,7 @@ try {
   function onScreenViewerLeft(m) {
     if (screenShare.role !== "host" || !m || !m.viewer || !m.viewer.peerId) return;
     closeHostPeer(m.viewer.peerId);
+    if (screenShare.localHint && screenShare.localHint.indexOf("与一位观看者") === 0) screenShare.localHint = "";
   }
   function onScreenAnswer(m) {
     if (screenShare.role !== "host" || !m || !m.from) return;
@@ -2207,7 +2495,7 @@ try {
     }
     var pc;
     try {
-      pc = new window.RTCPeerConnection({ iceServers: screenLib.SCREEN_CONFIG.iceServers });
+      pc = new window.RTCPeerConnection(rtcConfig());
     } catch (err) {
       screenShare.error = "创建 WebRTC 连接失败：" + screenErrText(err);
       return null;
@@ -2327,9 +2615,7 @@ try {
       }
       var old = v.lastUrl;
       v.lastUrl = url;
-      var el = $("screenframe");
-      el.src = url;
-      el.style.display = "block";
+      updateScreenPlaybackUi();
       if (old) { try { URL.revokeObjectURL(old); } catch (_) {} }
       renderScreenUi();
     };
@@ -2383,6 +2669,7 @@ try {
     screenShare.role = null;
     screenShare.pendingWatch = null;
     screenShare.error = "";
+    screenShare.localHint = "";
     renderScreenUi();
   }
   function stopScreenSharing(sendStop) {
@@ -2518,6 +2805,9 @@ try {
   $("screenresume").onclick = function () { setHostPaused(false, null, null); };
   $("screenunwatch").onclick = stopWatching;
   $("screenviewstop").onclick = stopWatching;
+  $("screenfullscreen").onclick = requestScreenFullscreen;
+  $("screenfloat").onclick = toggleScreenFloat;
+  document.addEventListener("fullscreenchange", function () { renderScreenUi(); });
   renderScreenUi();
 
   var ddz = { phase: "none", hand: [], selected: {} };

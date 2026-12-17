@@ -8,6 +8,8 @@ services:
       # 两者都给了才启用图片功能；留空则聊天/桌游照常，图片关闭。
       KVAULT_BASE: ${KVAULT_BASE:-}
       KVAULT_TOKEN: ${KVAULT_TOKEN:-}
+      # 可选：逗号/空白分隔的 STUN URL（仅 stun:/stuns:）；留空使用 Cloudflare 默认 STUN。
+      SCREEN_STUN_URLS: ${SCREEN_STUN_URLS:-}
     volumes:
       - chat_data:/data
     restart: unless-stopped

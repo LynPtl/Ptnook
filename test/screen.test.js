@@ -1,9 +1,12 @@
 import { env, SELF, runInDurableObject } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
+import { renderPage } from "../src/worker.js";
 import {
   ScreenShareSession,
   SCREEN_CLIENT_TYPES,
   SCREEN_RATE_MAX,
+  DEFAULT_STUN_URLS,
+  normalizeStunUrls,
   inactiveScreenState,
   screenStateMsg,
 } from "../src/screen.js";
@@ -289,6 +292,24 @@ describe("屏幕共享状态机（服务端）", () => {
     expect(SCREEN_CLIENT_TYPES.has("screen_frame")).toBe(false);
     expect(SCREEN_CLIENT_TYPES.has("screen_state")).toBe(false);
   });
+
+  it("STUN 配置可替换：默认 Cloudflare，支持逗号/空白/数组，过滤非 STUN 与注入字符", () => {
+    expect(DEFAULT_STUN_URLS).toEqual(["stun:stun.cloudflare.com:3478"]);
+    expect(normalizeStunUrls(undefined)).toEqual(["stun:stun.cloudflare.com:3478"]);
+    expect(normalizeStunUrls("")).toEqual(["stun:stun.cloudflare.com:3478"]);
+    expect(normalizeStunUrls(" stun:stun.qq.com:3478, stun:stun.miwifi.com:3478\nstun:stun.qq.com:3478 ")).toEqual([
+      "stun:stun.qq.com:3478",
+      "stun:stun.miwifi.com:3478",
+    ]);
+    expect(normalizeStunUrls(["stuns:stun.example.com:5349", "turn:turn.example.com:3478", "https://evil.example/a", "stun:bad\"</script>", "stun:a b"])).toEqual([
+      "stuns:stun.example.com:5349",
+    ]);
+    expect(normalizeStunUrls("not-a-stun, turn:x")).toEqual(["stun:stun.cloudflare.com:3478"]);
+    expect(normalizeStunUrls("STUN:Stun.Example.com:3478")).toEqual(["STUN:Stun.Example.com:3478"]);
+    expect(normalizeStunUrls("stun:[2001:db8::1]:3478")).toEqual(["stun:[2001:db8::1]:3478"]);
+    const many = Array.from({ length: 10 }, (_, i) => `stun:s${i}.example.com:3478`).join(",");
+    expect(normalizeStunUrls(many)).toHaveLength(6);
+  });
 });
 
 describe("ChatRoom 屏幕共享集成", () => {
@@ -300,10 +321,27 @@ describe("ChatRoom 屏幕共享集成", () => {
     expect(html).toContain('id="screenstop"');
     expect(html).toContain('id="screenresume"');
     expect(html).toContain('id="screenframe"');
-    expect(html).toContain('await import("/screen.js")');
+    expect(html).toContain('id="screenfullscreen"');
+    expect(html).toContain('id="screenfloat"');
+    expect(html).toContain('id="screenviewstage"');
+    expect(html).toContain('w.id = "screenfloatwin"');
+    expect(html).toContain("documentPictureInPicture");
+    expect(html).toContain("resize: both");
+    expect(html).toContain('var screenIceServers = [{"urls":"stun:stun.cloudflare.com:3478"}];');
+    expect(html).toContain("await import(\"/screen.js\")");
     expect(html).toContain("正在共享屏幕");
     expect(html).toContain("源窗口可能已最小化");
     expect(html).toContain("当前未配置 TURN");
+    // 离开房间前主动发 screen_leave/screen_stop；host 的 DataChannel 瞬断不再误报成全局错误
+    expect(html).toContain("sendScreen(\"screen_leave\", { sessionId: sid })");
+    expect(html).not.toContain("与观看者的数据通道已断开");
+    expect(html).not.toContain("与观看者的数据通道出错");
+  });
+
+  it("可配置 STUN 注入页面，非法/非 STUN 值被忽略", () => {
+    const html = renderPage(false, normalizeStunUrls("stun:stun.qq.com:3478, turn:evil.example:3478, stun:stun.example.com:3478"));
+    expect(html).toContain('var screenIceServers = [{"urls":"stun:stun.qq.com:3478"},{"urls":"stun:stun.example.com:3478"}];');
+    expect(html).not.toContain("turn:evil.example");
   });
 
   it("单共享者限制：第二个人 start 被拒绝，状态不变", async () => {
@@ -438,6 +476,46 @@ describe("ChatRoom 屏幕共享集成", () => {
     expect(st2.sessionId).not.toBe(st.sessionId);
     expect(st2.host.nick).toBe("B");
     a.ws.close(); b.ws.close(); c.ws.close();
+  });
+
+  it("分享中 viewer 点击离开/断线只移除该 viewer：host 会话保持 active，新 viewer 仍可加入", async () => {
+    const room = "screen-viewer-leave-host";
+    const a = await openWSCollect(room, "Host");
+    const b = await openWSCollect(room, "Viewer1");
+    await ready(a); await ready(b);
+    const st = await startShare(a);
+    await watchShare(b, st.sessionId);
+    await waitFor(() => lastState(a).viewerCount === 1);
+
+    // 模拟前端点击“离开”：先发 screen_leave 再关闭 WebSocket（服务端需要幂等处理两者）
+    const fromA = a.msgs.length;
+    send(b, { type: "screen_leave", sessionId: st.sessionId });
+    b.ws.close();
+    await waitFor(() => a.msgs.slice(fromA).some((m) => m.type === "screen_viewer_left" && m.viewer.nick === "Viewer1"));
+    await waitFor(() => lastState(a).active === true && lastState(a).viewerCount === 0);
+    expect(lastState(a).sessionId).toBe(st.sessionId);
+    expect(a.msgs.some((m) => m.type === "screen_ended")).toBe(false);
+    expect(a.msgs.some((m) => m.type === "screen_error")).toBe(false);
+
+    // 新 viewer 仍可加入同一个共享会话
+    const c = await openWSCollect(room, "Viewer2");
+    const cPeer = await ready(c);
+    const initialC = await waitFor(() => c.msgs.find((m) => m.type === "screen_state" && m.active));
+    expect(initialC.sessionId).toBe(st.sessionId);
+    await watchShare(c, st.sessionId);
+    const joined = await waitMsg(a, fromA, "screen_viewer_joined");
+    expect(joined.viewer.peerId).toBe(cPeer);
+    await waitFor(() => lastState(a).viewerCount === 1);
+    expect(lastState(a).active).toBe(true);
+    expect(lastState(a).sessionId).toBe(st.sessionId);
+
+    // 只有共享者停止共享才结束整个会话
+    const fromC = c.msgs.length;
+    send(a, { type: "screen_stop", sessionId: st.sessionId });
+    const ended = await waitMsg(c, fromC, "screen_ended");
+    expect(ended.reason).toBe("host_stop");
+    expect(ended.sessionId).toBe(st.sessionId);
+    c.ws.close();
   });
 
   it("共享者断线：结束会话并通知 viewer；viewer 断线只移除自己", async () => {
