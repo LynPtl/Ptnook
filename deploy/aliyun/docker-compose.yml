@@ -1,0 +1,74 @@
+name: ptnook
+
+# 阿里云 ECS 小范围部署：应用（复用仓库根目录 Dockerfile / entrypoint.sh） + Caddy 自动 HTTPS/WSS。
+# 用法见同目录 README.md。不要把密钥写进镜像或本文件，统一放在同目录 .env（已 gitignore）。
+
+services:
+  chatroom:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: ptnook-chatroom:local
+    environment:
+      PORT: "8080"
+      PERSIST_DIR: /data
+      # 两者都给了才启用图片功能；留空则聊天/桌游/屏幕共享照常，图片关闭。
+      KVAULT_BASE: ${KVAULT_BASE:-}
+      KVAULT_TOKEN: ${KVAULT_TOKEN:-}
+      # 仅 stun:/stuns:，逗号或空白分隔，最多 6 个；留空回退应用默认 Cloudflare STUN。
+      SCREEN_STUN_URLS: ${SCREEN_STUN_URLS:-}
+    expose:
+      - "8080"
+    # 默认不向宿主机暴露 8080；仅调试时用 compose override 临时映射到 127.0.0.1:8080，
+    # 不要对公网开放（HTTP 下浏览器不允许 getDisplayMedia 抓屏）。
+    volumes:
+      - ptnook_data:/data
+    restart: unless-stopped
+    # 健康检查继承 Dockerfile 里的 HEALTHCHECK（探测 http://127.0.0.1:8080/）。
+    mem_limit: 1g
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      chatroom:
+        condition: service_healthy
+    environment:
+      PTNOOK_DOMAIN: ${PTNOOK_DOMAIN:?请在 deploy/aliyun/.env 中设置 PTNOOK_DOMAIN}
+      PTNOOK_ACME_EMAIL: ${PTNOOK_ACME_EMAIL:?请在 deploy/aliyun/.env 中设置 PTNOOK_ACME_EMAIL}
+    ports:
+      - "${PTNOOK_HTTP_PORT:-80}:80"
+      - "${PTNOOK_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  # 固定卷名，备份/恢复命令不依赖 compose 项目名；房间历史/桌游/图片账本都在这里。
+  ptnook_data:
+    name: ptnook_data
+  # Caddy 证书与 ACME 账户状态，容器重建后无需重新申请证书。
+  caddy_data:
+    name: ptnook_caddy_data
+  caddy_config:
+    name: ptnook_caddy_config

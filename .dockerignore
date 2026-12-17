@@ -8,3 +8,5 @@ docs
 test
 CHANGELOG.md
 *.log
+.env
+deploy/aliyun/.env
