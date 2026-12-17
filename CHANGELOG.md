@@ -2,6 +2,14 @@
 
 本项目无既有 CHANGELOG，自本次起按版本记录功能变更。
 
+## 2026-12-17 — 阿里云部署支持仅公网 IP 的 HTTPS/WSS（Let's Encrypt shortlived）
+
+### 部署
+- `deploy/aliyun` 站点地址支持域名或公网 IP（`PTNOOK_SITE_ADDRESS`，兼容旧变量 `PTNOOK_DOMAIN`）：域名模式继续使用普通 ACME（classic/default）；公网 IP 模式由 `caddy-entrypoint.sh` 自动切换到 `Caddyfile.ip`，使用 Let's Encrypt IP 证书（`shortlived` profile，约 160 小时/6 天多，Caddy 自动续期）。
+- `Caddyfile.ip` 设置 `default_sni` 为公网 IP，避免浏览器裸 IP 访问不带 SNI、ECS 公网 IP 经 NAT 映射到私网网卡时 Caddy 找不到证书导致 TLS 握手失败。
+- Caddy 镜像固定为 `caddy:2.11.9-alpine`：该版本支持 Let's Encrypt IP 证书与 IP 挑战（HTTP-01 / TLS-ALPN-01 均保持启用，80 或 443 任一可达即可验证）。
+- `.env.example` 与 `deploy/aliyun/README.md` 增加「只有公网 IP、没有域名」配置、前提与限制、IPv6 注意事项、80/443 被拦截/未备案的备选方案（域名 DNS-01/HTTP-01、SSH 隧道、Tailscale 等）以及 IP 证书签发/续期/SNI 故障排查。
+
 ## 2026-12-17 — 屏幕共享修复、观看体验与 STUN 配置
 
 ### 修复

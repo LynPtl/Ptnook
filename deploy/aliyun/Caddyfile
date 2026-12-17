@@ -1,13 +1,15 @@
 # Ptnook 阿里云 ECS 反向代理：自动申请/续期 HTTPS 证书，并把 HTTP/WS 升级为 HTTPS/WSS。
 #
+# 域名模式配置（普通 ACME，classic profile）。只有公网 IP 时由 caddy-entrypoint.sh 选用 Caddyfile.ip。
+#
 # 环境变量（由 docker-compose.yml 从 .env 注入，缺失时校验失败，避免退化成不安全配置）：
-#   PTNOOK_DOMAIN       必填，已解析到本机公网 IP 的域名，例如 chat.example.com
+#   PTNOOK_SITE_ADDRESS 必填，已解析到本机公网 IP 的域名，例如 chat.example.com
 #   PTNOOK_ACME_EMAIL   必填，ACME 账号邮箱（Let's Encrypt / ZeroSSL 证书通知）
 {
 	email {$PTNOOK_ACME_EMAIL}
 }
 
-{$PTNOOK_DOMAIN} {
+{$PTNOOK_SITE_ADDRESS} {
 	encode zstd gzip
 
 	# Caddy 的 reverse_proxy 原生支持 WebSocket/WSS Upgrade，无需额外开关。

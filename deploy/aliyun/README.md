@@ -2,6 +2,8 @@
 
 面向**小范围 / 内部使用**的最小可用部署：在同一台阿里云 ECS 上用 Docker Compose 运行仓库现有应用镜像（`wrangler dev` / workerd 单进程自托管），前面用 Caddy 监听 80/443，自动申请并续期 HTTPS 证书，反向代理到应用 `8080` 并保留 WebSocket/WSS 升级。
 
+站点地址既可以是**域名**（普通 ACME 证书），也可以是**只有公网 IP、没有域名**（Let's Encrypt IP 证书，`shortlived` profile，约 6 天有效并自动续期）。入口脚本会根据 `.env` 中的地址自动选择对应的 Caddy 配置，无需手工改 `Caddyfile`。
+
 本目录只提供仓库内可交付配置，不连接或改动任何远端服务器。
 
 ## 架构与数据面
@@ -22,11 +24,12 @@
 2. **安全组**：
    - 入方向放行 TCP `80`、`443`（`0.0.0.0/0`），用于 HTTP→HTTPS 跳转、ACME 证书签发校验与 HTTPS/WSS。
    - **不要**对公网放行 `8080`；应用端口只在 compose 内部网络暴露。仅调试时可按需临时放行，但只允许自己的 IP，并优先用 SSH 隧道。
-3. **域名 DNS**：
-   - 准备一个域名，把 A 记录指向本 ECS 公网 IP。示例：`chat.example.com -> 101.200.130.139`（`101.200.130.139` 仅为示例地址，请换成你的 ECS 公网 IP）。
-   - 在 `deploy/aliyun/.env` 中填 `PTNOOK_DOMAIN` 和 `PTNOOK_ACME_EMAIL`。
-   - 国内地域 ECS 通过 80/443 对外提供网站服务通常需要完成 **ICP 备案**；未备案的域名可能被拦截，导致无法访问或证书签发失败。请提前在阿里云控制台确认。
-   - 把 `.env` 中 `PTNOOK_HTTP_PORT` / `PTNOOK_HTTPS_PORT` 保持默认 `80` / `443`；自动签发证书依赖这两个端口从公网可达。
+3. **站点地址（域名或公网 IP）**：
+   - **域名模式（推荐）**：准备一个域名，把 A/AAAA 记录指向本 ECS 公网 IP。示例：`chat.example.com -> 101.200.130.139`（`101.200.130.139` 仅为示例地址，请换成你的 ECS 公网 IP），在 `deploy/aliyun/.env` 中填 `PTNOOK_SITE_ADDRESS=chat.example.com`（兼容旧变量 `PTNOOK_DOMAIN`）。
+   - **只有公网 IP 模式**：无需域名，在 `deploy/aliyun/.env` 中填 `PTNOOK_SITE_ADDRESS=101.200.130.139`（填你的 ECS 公网 IP）。Caddy 会自动改用 Let's Encrypt IP 证书（`shortlived` profile），前提是 80（HTTP-01）或 443（TLS-ALPN-01）至少一个从公网可达，详见下方「只有公网 IP、没有域名」。
+   - 两种模式都必须填写 `PTNOOK_ACME_EMAIL`（ACME 账号邮箱，IP 证书同样需要）。
+   - 国内地域 ECS 通过 80/443 对外提供网站服务通常需要完成 **ICP 备案**，或受运营商/云厂商合规策略限制；未备案的域名或 IP 的 80/443 可能被拦截，导致无法访问或证书签发失败。请提前在阿里云控制台确认。
+   - 把 `.env` 中 `PTNOOK_HTTP_PORT` / `PTNOOK_HTTPS_PORT` 保持默认 `80` / `443`；自动签发证书依赖这两个端口从公网可达（IP 模式下至少一个）。
 4. **Docker 与 Compose v2**（示例，按系统选择其一）：
    - Ubuntu / Debian：
      ```sh
@@ -46,15 +49,16 @@
 ```sh
 cd deploy/aliyun
 cp .env.example .env
-# 编辑 .env，至少填写 PTNOOK_DOMAIN 与 PTNOOK_ACME_EMAIL
+# 编辑 .env，至少填写 PTNOOK_SITE_ADDRESS（域名或公网 IP）与 PTNOOK_ACME_EMAIL
 ```
 
 `.env` 主要变量：
 
 | 变量 | 必填 | 说明 |
 | --- | --- | --- |
-| `PTNOOK_DOMAIN` | 是 | 指向本机公网 IP 的域名，Caddy 据此申请证书并跳转 HTTPS |
-| `PTNOOK_ACME_EMAIL` | 是 | ACME 账号邮箱（Let's Encrypt / ZeroSSL） |
+| `PTNOOK_SITE_ADDRESS` | 是 | 站点地址：域名（如 `chat.example.com`）或本机公网 IP（如 `101.200.130.139`，IPv6 填裸地址）。Caddy 据此申请证书并跳转 HTTPS；填 IP 时自动使用 `shortlived` profile |
+| `PTNOOK_DOMAIN` | 否 | 旧变量名，兼容保留：未设置 `PTNOOK_SITE_ADDRESS` 时回退读取；两者都设置时以 `PTNOOK_SITE_ADDRESS` 为准 |
+| `PTNOOK_ACME_EMAIL` | 是 | ACME 账号邮箱（Let's Encrypt / ZeroSSL；IP 证书同样必填） |
 | `PTNOOK_HTTP_PORT` / `PTNOOK_HTTPS_PORT` | 否 | 宿主机监听端口，默认 `80` / `443`；除本地调试外不要改 |
 | `KVAULT_BASE` / `KVAULT_TOKEN` | 否 | 图片功能；两者都填才启用，任一留空则图片关闭，其它功能不受影响 |
 | `SCREEN_STUN_URLS` | 否 | STUN 列表，仅 `stun:`/`stuns:`，逗号或空白分隔，最多 6 个；示例已指向国内公共 STUN，可替换为自建 coturn 的 STUN 地址；留空回退 Cloudflare 默认 STUN（国内可能不可达） |
@@ -132,15 +136,20 @@ docker compose start chatroom
 
 ## 验证 HTTPS、WSS 与屏幕共享
 
-1. **HTTPS 与自动证书**：
+1. **HTTPS 与自动证书**（`SITE` 替换为你的域名或公网 IP，如 `chat.example.com` / `101.200.130.139`）：
    ```sh
-   curl -I http://$PTNOOK_DOMAIN        # 应返回 308 跳转到 https://
-   curl -I https://$PTNOOK_DOMAIN       # 应返回 HTTP/2 200，证书有效
+   SITE=101.200.130.139
+   curl -I http://$SITE                    # 应返回 308 跳转到 https://
+   curl -I https://$SITE                   # 应返回 HTTP/2 200，证书有效
+   # 查看当前证书主题/签发者/有效期：IP 模式应为 Let's Encrypt 且约 6 天有效
+   openssl s_client -connect $SITE:443 -servername $SITE </dev/null 2>/dev/null \
+     | openssl x509 -noout -subject -issuer -dates
+   # 注意：curl 直接访问 https://<裸IP> 不会发送 SNI，上面的 curl -I 已覆盖该场景（配置内含 default_sni）
    docker compose logs caddy | grep -i -E "certificate|acme|tls"   # 查看签发/续期日志
    ```
-2. **WebSocket/WSS 信令**：浏览器打开 `https://$PTNOOK_DOMAIN`，确认地址栏为安全连接；DevTools → Network → WS，输入房间名 + 昵称进入房间后应看到 `wss://$PTNOOK_DOMAIN/room/<房间>?nick=...` 状态 `101 Switching Protocols`。也可以用 `websocat` 或 `npx wscat -c "wss://$PTNOOK_DOMAIN/room/test?nick=test"` 简单验证握手与接收消息。
+2. **WebSocket/WSS 信令**：浏览器打开 `https://$SITE`（域名或公网 IP 模式均适用），确认地址栏为安全连接；DevTools → Network → WS，输入房间名 + 昵称进入房间后应看到 `wss://$SITE/room/<房间>?nick=...` 状态 `101 Switching Protocols`。也可以用 `websocat` 或 `npx wscat -c "wss://$SITE/room/test?nick=test"` 简单验证握手与接收消息。
 3. **屏幕共享（需要两个独立会话）**：
-   - 准备两个互不共享登录态的 Chrome profile（普通窗口 + 无痕窗口，或两个不同浏览器/profile），分别打开 `https://$PTNOOK_DOMAIN`，进入同一个房间、用不同昵称。
+   - 准备两个互不共享登录态的 Chrome profile（普通窗口 + 无痕窗口，或两个不同浏览器/profile），分别打开 `https://$SITE`，进入同一个房间、用不同昵称。
    - 窗口 A 点【共享屏幕】，选择屏幕/窗口/标签页；`getDisplayMedia` 在 HTTPS 下应正常弹出选择器。
    - 窗口 B 应出现「A 正在共享屏幕」和【观看】按钮，点击后出现画面；窗口 A 显示观看人数。
    - 依次验证：暂停/恢复、观看端拖拽调整大小、【全屏】、【悬浮窗】（Document PiP 或页面内悬浮窗）、停止观看/停止共享/关闭页面的清理。
@@ -152,25 +161,54 @@ docker compose start chatroom
 
 | 现象 | 排查方向 |
 | --- | --- |
-| 域名打不开 / `curl` 超时 | 检查 DNS A 记录是否已生效（`dig +short $PTNOOK_DOMAIN` 或 `nslookup`）；检查 ECS 安全组是否放行 TCP 80/443；检查服务器防火墙（`ufw`/`firewalld`/`iptables`）是否放行；国内地域确认域名备案状态。 |
-| 证书申请失败 / 浏览器证书错误 | `docker compose logs caddy` 查看 ACME 报错；确认 80/443 从公网可达、域名解析到本机、没有其他进程占用 80/443（`ss -lntp`）；确认 `PTNOOK_ACME_EMAIL` 有效；等待 DNS TTL 生效后 `docker compose restart caddy`。 |
-| 页面能打开但聊天/屏幕共享信令一直断开 | 检查 Caddy 日志与浏览器 Network → WS 是否 101；确认 `PTNOOK_DOMAIN` 与实际访问域名一致（跨域/错误域名会导致 WSS 失败）；检查反代是否保留 Upgrade（本仓库 Caddyfile 已原生支持）；查看 `docker compose logs chatroom`。 |
+| 站点打不开 / `curl` 超时 | 域名模式：检查 DNS A/AAAA 记录是否生效（`dig +short $PTNOOK_SITE_ADDRESS` 或 `nslookup`）及备案状态；IP 模式：确认 `PTNOOK_SITE_ADDRESS` 是 ECS 公网 IP（非私网 IP）；两种模式都检查 ECS 安全组、服务器防火墙（`ufw`/`firewalld`/`iptables`）是否放行 TCP 80/443。 |
+| 证书申请失败 / 浏览器证书错误 | `docker compose logs caddy` 查看 ACME 报错；确认 80/443 从公网可达、域名解析到本机（IP 模式确认填的是 ECS 公网 IP）、没有其他进程占用 80/443（`ss -lntp`）；确认 `PTNOOK_ACME_EMAIL` 有效；等待 DNS TTL 生效后 `docker compose restart caddy`。 |
+| IP 证书签发失败（只有公网 IP 模式） | 先确认日志显示「使用公网 IP 模式」且使用的是 `caddy:2.11.9-alpine`（旧版 Caddy 不支持 Let's Encrypt IP 证书/挑战）；确认 `PTNOOK_SITE_ADDRESS` 与 ECS 公网 IP 一致（不要填私网 IP 或带 `http://`、端口）；从公网测试 80 与 443 至少一个可达（`curl -I http://<IP>` / `curl -I https://<IP>`、云厂商安全组与系统防火墙）；确认系统时间准确；查看 ACME 错误是连接被重置/被拦截（合规/备案/防火墙）还是 CA 拒绝。排查时可临时改用 Let's Encrypt staging（`acme_ca`），不要通过删掉 `default_sni` 或降级 Caddy 绕过。 |
+| ACME 80/443 被拦截 / 未备案 | 国内地域 ECS 可能拦截未备案的 80/443；确认阿里云安全组与 ICP/合规策略，必要时改用已备案域名或 DNS-01（需要自建带 DNS provider 插件的 Caddy 镜像），或临时用 SSH 隧道到 `localhost` 测试。注意 DNS-01 只解决签发，不绕过 80/443 访问拦截。 |
+| IP 证书续期失败 / 约 6 天后过期 | `shortlived` 证书有效期约 160 小时，Caddy 会自动续期；检查 `docker compose logs caddy` 中的 `renew`/`acme` 日志，确认 Caddy 容器长期运行、`caddy_data` 卷可写、80/443 持续可达、系统时间准确。不要手动删除 `ptnook_caddy_data` 或把 Caddy 停到证书过期；如已过期，重启 Caddy 会重新申请。 |
+| 用公网 IP 访问出现 TLS 握手失败 / `internal error` | 浏览器访问裸 IP 通常不带 SNI；确认 `Caddyfile.ip` 保留了 `default_sni {$PTNOOK_SITE_ADDRESS}`，且没有把旧的域名证书/配置混用（切换模式后 `docker compose restart caddy`），并确认安全组放行 443。 |
+| 日志没有任何「使用公网 IP 模式 / 使用域名模式」输出或容器立即退出 | compose 将 `PTNOOK_SITE_ADDRESS` 与旧变量 `PTNOOK_DOMAIN` 都传给了 Caddy 入口脚本；确认 `.env` 至少设置了一个，且值不带 `http://`、`https://` 或端口，然后 `docker compose ps` / `docker compose logs caddy` 查看报错。 |
+| 页面能打开但聊天/屏幕共享信令一直断开 | 检查 Caddy 日志与浏览器 Network → WS 是否 101；确认 `PTNOOK_SITE_ADDRESS` 与实际访问的域名/IP 一致（跨域/错误地址会导致 WSS 失败）；检查反代是否保留 Upgrade（本仓库 Caddyfile 已原生支持）；查看 `docker compose logs chatroom`。 |
 | 应用容器一直 `unhealthy` / Caddy 不起 | `docker compose logs chatroom`；确认镜像构建成功、卷权限正常（entrypoint 以 `node` 用户写 `/data`）；首次启动 workerd 冷启动需数秒，Dockerfile 已给 30s `start_period`。 |
-| 屏幕共享按钮提示不支持/无法抓屏 | 必须用 `https://域名` 或 `http://localhost` 访问，不能用 `http://IP:8080`；本地证书不受信任也会导致页面不是安全上下文；检查是否使用了带自签证书/被中间页替换的访问方式。 |
+| 屏幕共享按钮提示不支持/无法抓屏 | 必须用受信任的 `https://域名`、`https://公网IP`（Let's Encrypt IP 证书）或 `http://localhost` 访问，不能用 `http://IP:8080`；证书不受信任也会导致页面不是安全上下文；检查是否使用了带自签证书/被中间页替换的访问方式。 |
 | 屏幕共享建立连接失败/超时 | 先确认 `SCREEN_STUN_URLS` 配置的 STUN 在当前网络可达（国内公共 STUN 可能波动，建议自建 coturn 的 STUN）；v1 无 TURN，对称 NAT/企业防火墙下 P2P 失败属已知限制；确认双方不是同一 Chrome profile 互相抢占会话（同一房间只允许 1 个共享者）。 |
 | 图片上传失败或图片功能不可用 | 确认 `KVAULT_BASE` 与 `KVAULT_TOKEN` 都已填写且凭据有效；只填一个时图片功能会整体关闭；检查应用日志与 K-Vault 可达性。 |
 | 磁盘/内存占用增长 | 查看 `docker compose logs` 与 `docker stats`；日志已限制 10MB×3；小范围场景可调低 `mem_limit`/`cpus`；长期大流量请按下方迁移说明重写。 |
 
-## “只有公网 IP、暂无域名”怎么处理
+## 只有公网 IP、没有域名（Let's Encrypt IP 证书）
 
-**不能**用 `http://101.200.130.139:8080` 或 `https://<公网IP>` 直接给普通用户抓屏：
+Let's Encrypt 自 2026-01-15 起支持为公网 IPv4/IPv6 地址签发证书。本目录已支持该模式：把 `.env` 中的 `PTNOOK_SITE_ADDRESS` 填成 ECS 公网 IP（例如 `101.200.130.139`），启动后由 `deploy/aliyun/caddy-entrypoint.sh` 自动选择 `Caddyfile.ip`，Caddy 使用 Let's Encrypt 的 `shortlived` profile 签发并自动续期，访问 `https://101.200.130.139` 即可获得安全上下文，浏览器 `getDisplayMedia()` 可正常抓屏，WSS 信令同样走 `wss://101.200.130.139`。
 
-- `getDisplayMedia()` 要求安全上下文：仅 `https://` 且证书受信任，或 `http://localhost` 可用。公网 IP 的 HTTP 不是安全上下文；给 IP 签发自签证书浏览器不信任，仍会被视为不安全。
-- **推荐**：绑定一个域名，把 A 记录指向 ECS 公网 IP（示例 `101.200.130.139`），按本文用 Caddy 自动签发证书。这是唯一稳定、对普通用户可用的方式（国内需注意备案）。
-- **仅内网/临时测试的替代**（不要让普通用户使用，也不要做成默认配置）：
-  - 用 SSH 端口转发把远端应用映射到本机：`ssh -L 8080:127.0.0.1:8080 user@ECS_IP`，本机访问 `http://localhost:8080`（属于安全上下文，可临时验证抓屏）。这需要临时让应用监听本地回环，或临时用仓库根目录 `docker-compose.yml` 启动（它会对外发布 8080，测试完请立即停止并确保安全组未对公网开放 8080）。
-  - Chrome 启动参数 `--unsafely-treat-insecure-origin-as-secure=http://ECS_IP:8080 --user-data-dir=...` 只适合开发者本机临时测试，每个用户都要手动加参数且存在安全风险，**不推荐**。
-  - 自签证书并手动导入系统/浏览器信任库同样不推荐给普通用户。
+**如何启用**
+
+```sh
+cd deploy/aliyun
+cp .env.example .env
+# 编辑 .env：
+#   PTNOOK_SITE_ADDRESS=101.200.130.139   # 换成你的 ECS 公网 IP（IPv6 填裸地址，不带方括号）
+#   PTNOOK_ACME_EMAIL=you@example.com     # 仍必填：Let's Encrypt 账号邮箱
+docker compose config
+docker compose up -d --build
+docker compose logs -f --tail=100 caddy   # 看到使用公网 IP 模式 / certificate obtained successfully
+curl -I https://101.200.130.139
+```
+
+**前提与限制**
+
+- 证书类型：IP 地址证书只能通过 ACME `shortlived` profile 签发，有效期约 **160 小时（约 6 天多）**；不能使用普通 90 天 classic 证书。Caddy 会在到期前自动续期，因此需要长期保持 Caddy 运行且验证端口可达。
+- 域名验证方式：Let's Encrypt 对 IP 只支持 **HTTP-01（公网 TCP 80）** 或 **TLS-ALPN-01（公网 TCP 443）**，不支持 DNS-01。`Caddyfile.ip` 两个挑战都保持启用，Caddy 会自动尝试/回退；也就是说只需安全组放行 80 或 443 中至少一个（同时放行最稳妥，443 还要承载 HTTPS/WSS）。部分旧教程要求 `disable_tlsalpn_challenge` 只走 HTTP-01，那是为规避旧版 Caddy/CertMagic 对 IP 的 TLS-ALPN 支持缺陷；本项目固定使用 `caddy:2.11.9-alpine`（certmagic v0.25.6 / acmez v3.1.7），其代码已包含 IP 的 TLS-ALPN-01 支持，因此不关闭它，保留它才能在 80 被拦时回退到 443 验证。
+- 无需域名、无需 ICP 备案域名即可申请证书；但**国内地域 ECS 的 80/443 可能因备案/合规策略被运营商或云厂商拦截**，导致 ACME 验证失败或站点无法访问。若 80/443 被拦截，见下方备选方案。
+- 浏览器访问裸 IP 时通常不发送 SNI；ECS 公网 IP 通过 NAT 映射到实例/容器私网网卡。配置中已用 `default_sni` 固定为你的公网 IP，避免 Caddy 按私网地址找证书导致 TLS 握手失败；若自行修改 `Caddyfile.ip` 请保留该设置。
+- 客户端必须信任 Let's Encrypt 证书链（主流浏览器正常；老旧/定制信任库环境需确认）。证书本身与域名证书一样是公开受信任 CA 签发，不需要也不应该手动点「继续访问」。
+- IPv6 地址同样受支持（`PTNOOK_SITE_ADDRESS` 填裸 IPv6，如 `2001:db8::1`，入口脚本会处理方括号），但需确认 ECS 已分配公网 IPv6、安全组放行 80/443。IPv6 下 HTTP-01 对 Host/SNI 细节更敏感，优先保证 443 可达以使用 TLS-ALPN-01。
+- Caddy 镜像固定为 `caddy:2.11.9-alpine`：IP 证书支持与 IP 挑战修复依赖 2.11.x 的较新版本，不建议降级到旧版 Caddy。
+
+**80/443 被拦截或未备案时的备选方案**
+
+1. **用免费/便宜域名指向该 IP（推荐替代）**：用 DuckDNS、nip.io/sslip.io（仅测试）或自有便宜域名把 A/AAAA 记录指向 ECS 公网 IP，然后改回域名模式（`PTNOOK_SITE_ADDRESS=你的域名`）。如果 80 可达，可直接用 Caddy 默认 HTTP-01/TLS-ALPN-01；如果 80/443 都不对公网开放但可改 DNS，则需要在 Caddy 中配置 DNS-01（官方 `caddy:2.11.9-alpine` 镜像不自带第三方 DNS provider 插件，需要用 `xcaddy` 构建包含 `caddy-dns/duckdns` 等插件的镜像，或使用其他 ACME 客户端）。注意国内 ECS 未备案域名走 80/443 仍可能被拦截，DNS-01 只解决签发，不解决 80/443 访问被拦的问题。
+2. **临时测试：SSH 隧道到 localhost**：`ssh -L 8080:127.0.0.1:8080 user@ECS_IP`，本机访问 `http://localhost:8080`（`localhost` 属安全上下文，可临时验证抓屏）。需要让应用仅监听远端本地回环（不要对公网放行 8080），测试完立即停止临时映射。
+3. **Chrome flag / 自签证书（不推荐给普通用户）**：`--unsafely-treat-insecure-origin-as-secure=http://ECS_IP:8080 --user-data-dir=...` 只适合开发者本机临时测试，每个用户都要手动加参数且降低安全性；自签证书手工导入信任库同样不推荐。
+4. **Tailscale 等内网方案（私域替代）**：小范围内部使用可把 ECS 和用户加入同一 Tailscale tailnet，通过 `https://<machine>.<tailnet>.ts.net` 访问（需要 Caddy 容器能访问宿主机 `tailscaled` 以获取 `.ts.net` 证书）或内网地址访问；适合私域，不适合面向公众。
 
 ## 当前方案定位与迁移说明
 

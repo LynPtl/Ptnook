@@ -48,7 +48,7 @@ Workers 与 Durable Objects 的免费额度足够自己人小范围使用。
 ## Docker 自托管（可选）
 
 不想用 Cloudflare 账号时，可以在任意有 Docker 的机器（NAS / 内网 / VPS）上跑同一份代码。
-阿里云 ECS + Docker + Caddy 自动 HTTPS/WSS 的完整步骤、备份与排障见 [`deploy/aliyun/README.md`](deploy/aliyun/README.md)。
+阿里云 ECS + Docker + Caddy 自动 HTTPS/WSS 的完整步骤、备份与排障见 [`deploy/aliyun/README.md`](deploy/aliyun/README.md)。站点地址既可以是域名，也可以是只有公网 IP、没有域名（Let's Encrypt IP 证书 `shortlived` profile）。
 
     KVAULT_BASE=https://your-kvault.pages.dev KVAULT_TOKEN=kvault_xxx docker compose up -d
 

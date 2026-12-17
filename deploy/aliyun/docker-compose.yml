@@ -34,18 +34,25 @@ services:
         max-file: "3"
 
   caddy:
-    image: caddy:2-alpine
+    # 固定 2.11.9：该版本包含 Let's Encrypt IP 证书（shortlived profile）与 IP 挑战修复。
+    image: caddy:2.11.9-alpine
     depends_on:
       chatroom:
         condition: service_healthy
+    # 入口脚本按站点地址是域名还是公网 IP 选择 Caddyfile / Caddyfile.ip。
+    entrypoint: ["/bin/sh", "/etc/caddy/caddy-entrypoint.sh"]
     environment:
-      PTNOOK_DOMAIN: ${PTNOOK_DOMAIN:?请在 deploy/aliyun/.env 中设置 PTNOOK_DOMAIN}
+      # 新变量名 PTNOOK_SITE_ADDRESS（域名或公网 IP）；未设置时兼容旧变量 PTNOOK_DOMAIN。
+      PTNOOK_SITE_ADDRESS: ${PTNOOK_SITE_ADDRESS:-${PTNOOK_DOMAIN:-}}
+      PTNOOK_DOMAIN: ${PTNOOK_DOMAIN:-}
       PTNOOK_ACME_EMAIL: ${PTNOOK_ACME_EMAIL:?请在 deploy/aliyun/.env 中设置 PTNOOK_ACME_EMAIL}
     ports:
       - "${PTNOOK_HTTP_PORT:-80}:80"
       - "${PTNOOK_HTTPS_PORT:-443}:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./Caddyfile.ip:/etc/caddy/Caddyfile.ip:ro
+      - ./caddy-entrypoint.sh:/etc/caddy/caddy-entrypoint.sh:ro
       - caddy_data:/data
       - caddy_config:/config
     restart: unless-stopped
