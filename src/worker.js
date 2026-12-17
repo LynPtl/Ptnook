@@ -1235,6 +1235,10 @@ export default {
       return handleImage(request, env, imgMatch[1]);
     }
 
+    if (url.pathname === "/healthz") {
+      return jsonResponse({ ok: true, images: Boolean(env.KVAULT_BASE && env.KVAULT_TOKEN) });
+    }
+
     const match = url.pathname.match(/^\/room\/([^/]+)$/);
 
     if (match) {
@@ -1430,7 +1434,22 @@ export function renderPage(imagesEnabled, stunUrls = ["stun:stun.cloudflare.com:
   #pokerbtns input { width: 64px; padding: 4px 6px; border-radius: 6px; border: 1px solid #ccc; }
   #composer { display: flex; gap: 8px; padding: 12px 16px; background: #fff; border-top: 1px solid #eee; align-items: flex-end; }
   #composer textarea { flex: 1; resize: none; height: 40px; max-height: 120px; line-height: 20px; font-family: inherit; }
+  #composer #imagePick { background: #f7f7f7; color: #444; border: 1px solid #ddd; padding: 8px 10px; font-size: 13px; }
+  #composer #imagePick:hover { background: #eee; }
   #status { font-size: 12px; color: #c00; padding: 0 16px; }
+  .pending-msg { opacity: .94; border: 1px dashed #d5d5d5; border-radius: 8px; padding: 8px 10px; background: #fafafa; }
+  .pending-msg[data-status="failed"] { border-color: #e0a09a; background: #fff6f5; }
+  .pending-msg .pending-preview { max-width: 100%; max-height: 240px; border-radius: 8px; display: block; margin: 4px 0; opacity: .85; }
+  .pending-msg .pending-status { font-size: 12px; color: #555; }
+  .pending-msg .pending-progress { height: 4px; background: #e2e2e2; border-radius: 2px; margin: 4px 0; overflow: hidden; }
+  .pending-msg .pending-progress-fill { height: 100%; width: 0; background: #2f6feb; transition: width .12s linear; }
+  .pending-msg .pending-progress-fill.indeterminate { width: 40%; animation: pending-indeterminate 1.2s ease-in-out infinite; }
+  @keyframes pending-indeterminate { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }
+  .pending-msg .pending-error { color: #c00; font-size: 12px; margin-top: 2px; white-space: pre-wrap; }
+  .pending-msg .pending-actions { display: flex; gap: 6px; margin-top: 4px; }
+  .pending-msg .pending-actions button { padding: 4px 10px; font-size: 12px; }
+  .pending-msg .pending-actions button.secondary { background: #888; }
+  .pending-msg .pending-actions button.secondary:hover { background: #6f6f6f; }
   #screenbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 16px; background: #eef4ff; border-bottom: 1px solid #dbe5f5; font-size: 13px; }
   #screenstatus { font-weight: 600; color: #234; }
   #screenhint { color: #a35a00; font-size: 12px; }
@@ -1524,6 +1543,8 @@ export function renderPage(imagesEnabled, stunUrls = ["stun:stun.cloudflare.com:
       <div id="pokerbtns"></div>
     </div>
     <form id="composer">
+      <input id="imageFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" multiple style="display:none">
+      <button id="imagePick" type="button" title="选择图片（也可以直接粘贴）" style="display:none">图片</button>
       <textarea id="text" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）" maxlength="2000" rows="1"></textarea>
       <button type="submit">发送</button>
     </form>
@@ -1555,6 +1576,15 @@ try {
   screenLib = await import("/screen.js");
 } catch (err) {
   console.error("screen.js 加载失败，屏幕共享不可用", err);
+}
+let imageUploadLib = null;
+// 图片预处理与后台上传队列。未配置图床时不加载；加载失败仅禁用图片上传，聊天不受影响。
+if (imagesEnabled) {
+  try {
+    imageUploadLib = await import("/image-upload.js");
+  } catch (err) {
+    console.error("image-upload.js 加载失败，图片上传不可用", err);
+  }
 }
 (function () {
   var room, nick, ws, reconnectDelay = 500, manualClose = false, reconnectTimer = null, pendingDivider = false, lastHintAt = 0;
@@ -1605,7 +1635,7 @@ try {
     try { if (ts) localStorage.setItem(lsKey(), String(ts)); } catch (_) {}
   }
   function msgEls() {
-    return Array.prototype.slice.call($("messages").querySelectorAll(".msg"));
+    return Array.prototype.slice.call($("messages").querySelectorAll(".msg:not(.pending-msg)"));
   }
   function lastMsgTs() {
     var els = msgEls();
@@ -1657,6 +1687,19 @@ try {
     var box = $("messages");
     box.scrollTop = box.scrollHeight;
   }
+  function clearChatMessages() {
+    var box = $("messages");
+    var old = box.querySelectorAll(".msg:not(.pending-msg), .sys, .divider");
+    for (var i = 0; i < old.length; i++) {
+      if (old[i].parentNode) old[i].parentNode.removeChild(old[i]);
+    }
+  }
+  function appendMessageNode(el) {
+    var box = $("messages");
+    var pending = box.querySelector(".pending-msg");
+    if (pending) box.insertBefore(el, pending);
+    else box.appendChild(el);
+  }
   function fmtTime(ts) {
     if (!ts) return "";
     var d = new Date(ts);
@@ -1669,6 +1712,7 @@ try {
     room = $("room").value.trim();
     nick = $("nick").value.trim();
     if (!room) { $("room").focus(); return; }
+    if (imageQueue) imageQueue.cancelAll();
     teardown();
     manualClose = false;
     pendingDivider = true;
@@ -1683,6 +1727,7 @@ try {
     manualClose = true;
     markRead();
     teardown();
+    if (imageQueue) imageQueue.cancelAll();
     $("chat").style.display = "none";
     $("join").style.display = "flex";
     $("messages").innerHTML = "";
@@ -1700,12 +1745,17 @@ try {
     var proto = location.protocol === "https:" ? "wss:" : "ws:";
     var url = proto + "//" + location.host + "/room/" + encodeURIComponent(room) + "?nick=" + encodeURIComponent(nick);
     ws = new WebSocket(url);
-    ws.onopen = function () { reconnectDelay = 500; $("status").textContent = ""; };
+    ws.onopen = function () {
+      reconnectDelay = 500;
+      $("status").textContent = "";
+      if (imageQueue) imageQueue.flush();
+    };
     ws.onmessage = function (e) {
       var m;
       try { m = JSON.parse(e.data); } catch (_) { return; }
       if (m.type === "chat") {
         addChat(m.nick, m.text, m.ts);
+        reconcileSentPending(m.nick, m.text);
         // 新消息响铃：非自己发的、且（不在前台或不在底部）
         if (m.nick !== nick && (document.hidden || !atBottom())) {
           playNotificationSound();
@@ -1714,8 +1764,8 @@ try {
       else if (m.type === "system") addSystem(m.text);
       else if (m.type === "presence") $("countLabel").textContent = "在线 " + m.count + " 人";
       else if (m.type === "history") {
-        $("messages").innerHTML = "";
-        (m.items || []).forEach(function (it) { addChat(it.nick, it.text, it.ts); });
+        clearChatMessages();
+        (m.items || []).forEach(function (it) { addChat(it.nick, it.text, it.ts); reconcileSentPending(it.nick, it.text); });
         if (pendingDivider) {
           pendingDivider = false;
           if (!showDivider(lsGet())) scrollToBottom();
@@ -3173,7 +3223,7 @@ try {
       b.textContent = t;
     }
     div.appendChild(head); div.appendChild(b);
-    $("messages").appendChild(div);
+    appendMessageNode(div);
     if (wasBottom) scrollToBottom();
   }
   function addSystem(t) {
@@ -3181,102 +3231,232 @@ try {
     var div = document.createElement("div");
     div.className = "sys";
     div.textContent = t;
-    $("messages").appendChild(div);
+    appendMessageNode(div);
     if (wasBottom) scrollToBottom();
   }
 
-  var uploadingImage = false;
-  var MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+  var imageQueue = null;
+  var pendingUi = {};
+  var imageUploadConfig = {};
+  try {
+    if (window.PTNOOK_IMAGE_UPLOAD_CONFIG && typeof window.PTNOOK_IMAGE_UPLOAD_CONFIG === "object") {
+      imageUploadConfig = window.PTNOOK_IMAGE_UPLOAD_CONFIG;
+    }
+  } catch (_) {}
 
-  // 压缩：最长边 1600px、WebP。GIF 不压（会丢动画），解码失败就原样上传交给服务端校验。
-  function compressImage(file, quality) {
-    return new Promise(function (resolve) {
-      if (file.type === "image/gif") { resolve(file); return; }
-      var url = URL.createObjectURL(file);
-      var img = new Image();
-      img.onload = function () {
-        try {
-          var w = img.naturalWidth || 1;
-          var h = img.naturalHeight || 1;
-          var scale = Math.min(1, 1600 / Math.max(w, h));
-          var canvas = document.createElement("canvas");
-          canvas.width = Math.max(1, Math.round(w * scale));
-          canvas.height = Math.max(1, Math.round(h * scale));
-          canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
-          URL.revokeObjectURL(url);
-          if (!canvas.toBlob) { resolve(file); return; }
-          canvas.toBlob(function (blob) { resolve(blob || file); }, "image/webp", quality);
-        } catch (_) {
-          // 上下文创建/绘制失败：原图交给服务端校验，绝不让 Promise 悬着
-          URL.revokeObjectURL(url);
-          resolve(file);
-        }
-      };
-      img.onerror = function () { URL.revokeObjectURL(url); resolve(file); };
-      img.src = url;
+  function uploadImageBlob(blob, opts) {
+    return imageUploadLib.uploadImageViaXHR(blob, {
+      room: room,
+      signal: opts && opts.signal,
+      onProgress: opts && opts.onProgress,
     });
   }
 
-  function insertAtCursor(text) {
-    var el = $("text");
-    var start = el.selectionStart == null ? el.value.length : el.selectionStart;
-    var end = el.selectionEnd == null ? el.value.length : el.selectionEnd;
-    el.value = el.value.slice(0, start) + text + el.value.slice(end);
-    try { el.selectionStart = el.selectionEnd = start + text.length; } catch (_) {}
-    el.focus();
+  function sendImageViaWs(item) {
+    if (!ws || ws.readyState !== 1) return false;
+    try {
+      ws.send(JSON.stringify({ type: "chat", text: item.text || ("![](" + item.url + ")") }));
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
-  function sendPastedImage(file) {
-    if (uploadingImage) return;
-    uploadingImage = true;
-    $("status").textContent = "图片上传中…";
-    compressImage(file, 0.82)
-      .then(function (blob) {
-        return blob.size > MAX_IMAGE_BYTES ? compressImage(file, 0.6) : blob;
-      })
-      .then(function (blob) {
-        if (blob.size > MAX_IMAGE_BYTES) throw new Error("图片太大（压缩后仍超过 2 MB）");
-        return fetch("/upload?room=" + encodeURIComponent(room), {
-          method: "POST",
-          headers: { "Content-Type": blob.type || "image/webp" },
-          body: blob,
-        });
-      })
-      .then(function (res) {
-        return res.json().catch(function () { return null; }).then(function (data) {
-          if (!res.ok || !data || !data.url) throw new Error((data && data.error) || ("上传失败 " + res.status));
-          return data;
-        });
-      })
-      .then(function (data) {
-        // 不自动发送：插到光标处，用户可以再补一句说明。
-        insertAtCursor("![](" + data.url + ")");
-        $("status").textContent = "";
-      })
-      .catch(function (err) {
-        $("status").textContent = (err && err.message) || "图片上传失败";
-      })
-      .finally(function () { uploadingImage = false; });
+  function pendingStatusText(item) {
+    if (item.status === "queued") return "排队中…";
+    if (item.status === "uploading") {
+      if (typeof item.progress !== "number") return "图片上传中…";
+      var pct = Math.max(0, Math.min(100, Math.round(item.progress * 100)));
+      if (pct >= 100) return "图片上传中…（等待图床处理）";
+      return "图片上传中… " + pct + "%";
+    }
+    if (item.status === "waiting") return "图片已上传，等待连接后发送…";
+    if (item.status === "failed") return "图片上传失败";
+    if (item.status === "sent") return "已发送";
+    return "";
+  }
+
+  function createPendingRow(item) {
+    var wrap = document.createElement("div");
+    wrap.className = "msg pending-msg";
+    wrap.dataset.pendingId = item.id;
+    var head = document.createElement("div");
+    head.className = "head";
+    var s = document.createElement("span");
+    s.className = "nick";
+    s.textContent = nick || "我";
+    var tm = document.createElement("span");
+    tm.className = "time";
+    tm.textContent = "图片";
+    head.appendChild(s); head.appendChild(tm);
+    var body = document.createElement("div");
+    body.className = "body";
+    if (item.previewUrl) {
+      var img = document.createElement("img");
+      img.className = "pending-preview";
+      img.alt = "待发送图片预览";
+      img.src = item.previewUrl;
+      body.appendChild(img);
+    }
+    var status = document.createElement("div");
+    status.className = "pending-status";
+    var bar = document.createElement("div");
+    bar.className = "pending-progress";
+    var fill = document.createElement("div");
+    fill.className = "pending-progress-fill";
+    bar.appendChild(fill);
+    var err = document.createElement("div");
+    err.className = "pending-error";
+    err.style.display = "none";
+    var actions = document.createElement("div");
+    actions.className = "pending-actions";
+    var retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.textContent = "重试";
+    retryBtn.onclick = function () { if (imageQueue) imageQueue.retry(item.id); };
+    var removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "secondary";
+    removeBtn.onclick = function () { if (imageQueue) imageQueue.remove(item.id); };
+    actions.appendChild(retryBtn); actions.appendChild(removeBtn);
+    body.appendChild(status); body.appendChild(bar); body.appendChild(err); body.appendChild(actions);
+    wrap.appendChild(head); wrap.appendChild(body);
+    return {
+      el: wrap,
+      statusEl: status,
+      bar: bar,
+      fill: fill,
+      errEl: err,
+      retryBtn: retryBtn,
+      removeBtn: removeBtn,
+      previewUrl: item.previewUrl || "",
+    };
+  }
+
+  function updatePendingRow(ui, item) {
+    ui.el.dataset.status = item.status;
+    ui.statusEl.textContent = pendingStatusText(item);
+    if (item.status === "uploading") {
+      ui.bar.style.display = "block";
+      if (typeof item.progress === "number") {
+        ui.fill.classList.remove("indeterminate");
+        ui.fill.style.width = Math.max(0, Math.min(100, Math.round(item.progress * 100))) + "%";
+      } else {
+        ui.fill.classList.add("indeterminate");
+        ui.fill.style.width = "";
+      }
+    } else if (item.status === "waiting") {
+      ui.bar.style.display = "block";
+      ui.fill.classList.remove("indeterminate");
+      ui.fill.style.width = "100%";
+    } else {
+      ui.bar.style.display = "none";
+    }
+    if (item.status === "failed") {
+      ui.errEl.textContent = item.error || "图片上传失败";
+      ui.errEl.style.display = "block";
+    } else {
+      ui.errEl.textContent = "";
+      ui.errEl.style.display = "none";
+    }
+    ui.retryBtn.style.display = item.status === "failed" ? "" : "none";
+    ui.removeBtn.textContent = item.status === "failed" || item.status === "sent" ? "移除" : "取消";
+  }
+
+  function destroyPendingRow(id) {
+    var ui = pendingUi[id];
+    if (!ui) return;
+    if (ui.previewUrl) {
+      try { URL.revokeObjectURL(ui.previewUrl); } catch (_) {}
+    }
+    if (ui.el.parentNode) ui.el.parentNode.removeChild(ui.el);
+    delete pendingUi[id];
+  }
+
+  function syncPendingDom(items) {
+    var box = $("messages");
+    var seen = {};
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      seen[item.id] = true;
+      var ui = pendingUi[item.id];
+      if (!ui) {
+        ui = createPendingRow(item);
+        pendingUi[item.id] = ui;
+        box.appendChild(ui.el);
+      }
+      updatePendingRow(ui, item);
+    }
+    Object.keys(pendingUi).forEach(function (id) {
+      if (!seen[id]) destroyPendingRow(id);
+    });
+  }
+
+  function reconcileSentPending(n, t) {
+    if (!imageQueue || n !== nick) return;
+    var items = imageQueue.getItems();
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].status === "sent" && t.indexOf("![](" + items[i].url + ")") !== -1) {
+        imageQueue.remove(items[i].id);
+        return;
+      }
+    }
+  }
+
+  function queueImageFile(file) {
+    if (!imageQueue || !file) return;
+    var wasBottom = atBottom();
+    var previewUrl = "";
+    try { previewUrl = URL.createObjectURL(file); } catch (_) {}
+    try {
+      imageQueue.enqueue(file, { previewUrl: previewUrl });
+    } catch (_) {
+      if (previewUrl) {
+        try { URL.revokeObjectURL(previewUrl); } catch (_) {}
+      }
+      return;
+    }
+    if (wasBottom) scrollToBottom();
+  }
+
+  if (imagesEnabled && imageUploadLib) {
+    imageQueue = imageUploadLib.createUploadQueue({
+      config: imageUploadConfig,
+      prepare: function (file, ctx) {
+        return imageUploadLib.prepareImage(file, (ctx && ctx.config) || imageUploadConfig);
+      },
+      upload: uploadImageBlob,
+      send: sendImageViaWs,
+    });
+    imageQueue.subscribe(syncPendingDom);
+    $("imagePick").style.display = "";
+    $("imagePick").onclick = function () { $("imageFile").click(); };
+    $("imageFile").onchange = function () {
+      var files = $("imageFile").files || [];
+      for (var i = 0; i < files.length; i++) {
+        if (String(files[i].type || "").indexOf("image/") === 0) queueImageFile(files[i]);
+      }
+      $("imageFile").value = "";
+    };
   }
 
   $("text").addEventListener("paste", function (e) {
-    if (!imagesEnabled) return; // 未配置图床：交给浏览器默认粘贴
+    if (!imagesEnabled || !imageQueue) return; // 未配置图床：交给浏览器默认粘贴
     var items = e.clipboardData && e.clipboardData.items;
     if (!items) return;
+    var files = [];
     for (var i = 0; i < items.length; i++) {
       if (items[i].kind === "file" && String(items[i].type || "").indexOf("image/") === 0) {
         var file = items[i].getAsFile();
-        if (file) {
-          e.preventDefault();
-          sendPastedImage(file);
-          return;
-        }
+        if (file) files.push(file);
       }
     }
+    if (!files.length) return;
+    e.preventDefault();
+    for (var j = 0; j < files.length; j++) queueImageFile(files[j]);
   });
 
   function sendMessage() {
-    if (uploadingImage) return;
     var t = $("text").value.trim();
     if (!t || !ws || ws.readyState !== 1) return;
     if (t === "/ddz") {

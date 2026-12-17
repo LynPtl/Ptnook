@@ -1073,13 +1073,23 @@ describe("图片上传与读取路由", () => {
 });
 
 describe("前端粘贴图片", () => {
-  it("页面注入 imagesEnabled 开关并注册粘贴上传", async () => {
+  it("页面注入 imagesEnabled 开关、后台队列与粘贴/选择上传入口", async () => {
     const html = await (await SELF.fetch("https://example.com/")).text();
     expect(html).toContain("var imagesEnabled = true;");
     expect(html).toContain('addEventListener("paste"');
     expect(html).toContain("图片上传中…");
-    expect(html).toContain("insertAtCursor");
+    expect(html).toContain('await import("/image-upload.js")');
+    expect(html).toContain("createUploadQueue");
+    expect(html).toContain("pending-msg");
+    expect(html).toContain("重试");
+    expect(html).not.toContain("if (uploadingImage) return;");
     expect(html).toMatch(/\.msg \.body img\s*\{/);
+  });
+
+  it("/healthz 返回应用健康状态", async () => {
+    const res = await SELF.fetch("https://example.com/healthz");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, images: true });
   });
 });
 
