@@ -1,0 +1,12 @@
+[Unit]
+Description=Ptnook Aliyun ECS health check
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# 按实际仓库路径修改 WorkingDirectory 与脚本路径（示例假设仓库在 /opt/ptnook）。
+WorkingDirectory=/opt/ptnook/deploy/aliyun
+# --quiet 只记录 WARN/FAIL 与汇总；失败时尝试重启应用容器（保留数据卷），并让 service 标记为失败。
+ExecStart=/bin/sh -c 'cd /opt/ptnook/deploy/aliyun && ./healthcheck.sh --quiet || { echo "ptnook: healthcheck 失败，重启 chatroom/caddy"; docker compose restart chatroom caddy; exit 1; }'
+TimeoutStartSec=120

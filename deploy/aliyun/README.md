@@ -6,6 +6,8 @@
 
 本目录只提供仓库内可交付配置，不连接或改动任何远端服务器。
 
+> **已知限制 / 勿动旧容器**：宿主机上可能另有一个旧的 `ptnook` 容器（监听 `8089` 端口），它不属于本目录的 Compose 项目（本项目的服务容器由 compose 管理，应用只在内部暴露 `8080`，由 Caddy 监听 80/443）。**不要停止、删除、重建或清理旧的 `8089` 容器及其数据卷，除非所有者明确确认**；同样不要为了让 80/443 通过而误删它。
+
 ## 架构与数据面
 
 ```
@@ -49,7 +51,9 @@
 ```sh
 cd deploy/aliyun
 cp .env.example .env
+chmod 600 .env
 # 编辑 .env，至少填写 PTNOOK_SITE_ADDRESS（域名或公网 IP）与 PTNOOK_ACME_EMAIL
+# 可用 git check-ignore deploy/aliyun/.env 确认它被忽略，绝不要把 .env / 密钥提交到仓库
 ```
 
 `.env` 主要变量：
@@ -63,7 +67,7 @@ cp .env.example .env
 | `KVAULT_BASE` / `KVAULT_TOKEN` | 否 | 图片功能；两者都填才启用，任一留空则图片关闭，其它功能不受影响 |
 | `SCREEN_STUN_URLS` | 否 | STUN 列表，仅 `stun:`/`stuns:`，逗号或空白分隔，最多 6 个；示例已指向国内公共 STUN，可替换为自建 coturn 的 STUN 地址；留空回退 Cloudflare 默认 STUN（国内可能不可达） |
 
-密钥只通过 `.env` 注入容器环境变量，entrypoint 启动时写入容器内 `.dev.vars`（权限 600），**不会写进镜像层**；`.env` 已加入 `.gitignore`，不要提交。
+密钥只通过 `.env` 注入容器环境变量，entrypoint 启动时写入容器内 `.dev.vars`（权限 600），**不会写进镜像层**；`.env` 已加入 `.gitignore`，不要提交，并保持宿主机文件权限 `600`（`chmod 600 .env`，仅当前用户可读）。仓库内任何文件都不得写入真实 `KVAULT_TOKEN`、`KVAULT_BASE` 或 ACME 邮箱等部署方信息。
 
 ### STUN 说明（国内网络）
 
@@ -91,17 +95,50 @@ docker compose logs -f --tail=100 caddy
 docker compose logs -f --tail=100 chatroom
 ```
 
-日志使用 `json-file` 驱动，单容器最多 3 个 10MB 文件，避免磁盘被写满。Caddy 会通过健康检查接口 `127.0.0.1:2019/config/`，应用健康检查复用 Dockerfile 中的 `fetch('http://127.0.0.1:8080/')`。
+日志使用 `json-file` 驱动，单容器最多 3 个 10MB 文件，避免磁盘被写满（`docker compose logs` 查看）。Caddy 健康检查探测 `127.0.0.1:2019/config/`；应用健康检查探测 `http://127.0.0.1:8080/healthz`（compose 与 Dockerfile 都声明了 `/healthz`，返回 `{"ok":true,...}`）。两个服务均设置 `restart: unless-stopped`。
 
-**更新**
+**更新（标准流程）**
 
 ```sh
+cd deploy/aliyun
+git log -1 --oneline                 # 记录更新前版本，便于回滚
+./healthcheck.sh                     # 更新前先确认基线健康（首次使用确保 chmod +x healthcheck.sh）
+docker compose config                # 校验 .env 与 compose 语法
+# 先备份数据卷（强烈建议；见下方「备份与恢复」）
+mkdir -p /var/backups/ptnook
+docker run --rm -v ptnook_data:/data -v /var/backups/ptnook:/backup alpine \
+  tar czf /backup/ptnook-data-$(date +%F-%H%M).tar.gz -C /data .
 # 在服务器上拉取新代码后（不要在有未提交改动时覆盖）
+git pull --ff-only
 docker compose up -d --build
-# 或者：docker compose build --pull chatroom && docker compose up -d
+./healthcheck.sh
 ```
 
+也可以只重建应用：`docker compose build --pull chatroom && docker compose up -d`。
+
 容器重建后命名卷 `ptnook_data` 保留，房间历史/桌游/图片账本不丢；Caddy 证书卷保留，无需重新申请。更新会短暂中断连接（单进程、无优雅关机）。
+
+**部署后检查清单**
+
+1. `docker compose ps`：`chatroom` 与 `caddy` 都是 `Up` 且 health 为 `healthy`（刚启动 30 秒内可能显示 `starting`）。
+2. `./healthcheck.sh`：退出码 0；或手动 `curl -fsS https://<站点>/healthz` 返回 `{"ok":true,...}`。
+3. `docker compose logs --tail=100 chatroom` / `caddy`：无反复重启、ACME 续期失败或 DNS/连接错误。
+4. 浏览器打开 `https://<站点>`：登录、发一条文本消息、确认 WebSocket 101；如启用图片，粘贴一张图确认后台队列显示进度并最终发送一次；如使用屏幕共享，验证共享与观看。
+5. 查看磁盘：`./healthcheck.sh` 中磁盘使用率无 WARN/FAIL；日志已由 `json-file` 轮转限制为 3×10MB/容器。
+
+**回滚**
+
+```sh
+cd deploy/aliyun
+git log --oneline -5                  # 找到上一个正常版本
+git checkout <上一个正常的 commit 或 tag>
+docker compose config
+docker compose up -d --build
+./healthcheck.sh
+```
+
+- 代码回滚不会自动回滚数据卷；本应用数据为兼容性较好的 JSON/SQLite 状态，但跨版本回滚前若不确定，应先停应用并按「备份与恢复」用更新前的备份恢复 `ptnook_data`。
+- 回滚后确认 `docker compose ps`、`./healthcheck.sh` 和浏览器实测；不要把 `docker compose down -v` 当作回滚手段（会删数据卷与证书卷）。
 
 **停止 / 重启**
 
@@ -112,27 +149,77 @@ docker compose down          # 停止并删除容器，保留数据卷与证书�
 # 警告：docker compose down -v 会删除 ptnook_data / caddy_data，不可恢复
 ```
 
+## 运维健康检查（healthcheck.sh / cron / systemd）
+
+`deploy/aliyun/healthcheck.sh` 是 POSIX `sh` 脚本，不依赖 Python/jq/websocat，可在 ECS 上手动执行或由 cron/systemd timer 定时调用。它只读检查，不会修改容器或卷（需要自动重启时由下方 cron/systemd 示例包裹）。
+
+```sh
+cd deploy/aliyun
+chmod +x healthcheck.sh      # 首次克隆若丢失可执行位
+./healthcheck.sh             # 输出 PASS/FAIL/WARN 行；全部通过退出 0
+./healthcheck.sh --quiet     # 只输出 WARN/FAIL 与汇总（适合 cron 日志）
+./healthcheck.sh --ws        # 额外做一次 WebSocket Upgrade 握手检查（默认检查 /healthz）
+```
+
+检查项与判定：
+
+- 容器：`chatroom`、`caddy` 必须处于 running；配置了 healthcheck 时要求 `healthy`（`starting` 记 WARN，`unhealthy`/退出记 FAIL）。
+- HTTPS：`https://<PTNOOK_SITE_ADDRESS>[:PORT]/` 返回 HTTP 200。
+- 应用健康端点：`https://<站点>/healthz` 返回包含 `"ok":true` 的 JSON（加 `--ws` 时再验证 `/room/...` 的 `101 Switching Protocols`）。
+- 证书：通过 `openssl` 检查站点证书；已过期记 FAIL；不足 5 天记 WARN（退出码仍为 0，提醒检查 Caddy 自动续期）。
+- 磁盘：默认检查 `/` 使用率；≥ `DISK_WARN_PCT`（默认 85）记 WARN，≥ `DISK_FAIL_PCT`（默认 95）记 FAIL；可用 `HEALTHCHECK_PATH=/data` 换路径。
+- `.env`：若存在且组/其他用户可读，记 WARN 提醒 `chmod 600 .env`。
+
+退出码：`0` 无 FAIL（可含 WARN），`1` 有 FAIL，`2` 参数错误。需要的基础工具：`docker`（Compose v2）、`curl`、`openssl`、`df`、`awk`、`sed`。
+
+**cron 示例**（每 5 分钟检查；失败时记录并尝试重启应用容器，保留数据卷）：
+
+```sh
+sudo mkdir -p /var/log
+# crontab -e 加入（按实际仓库路径修改 /opt/ptnook）
+*/5 * * * * cd /opt/ptnook/deploy/aliyun && ./healthcheck.sh --quiet >> /var/log/ptnook-health.log 2>&1 || { echo "$(date -Is) healthcheck failed; restarting chatroom" >> /var/log/ptnook-health.log; cd /opt/ptnook/deploy/aliyun && docker compose restart chatroom >> /var/log/ptnook-health.log 2>&1; }
+```
+
+- 日志位置：`/var/log/ptnook-health.log`（只含 WARN/FAIL 与汇总；建议配置 `logrotate` 或定期归档，避免长期增长）。容器日志仍用 `docker compose logs chatroom` / `caddy` 查看。
+- 若不想配置 cron 写文件，可把 `./healthcheck.sh --quiet` 的输出改用 `logger -t ptnook-health` 写入 syslog。
+
+**systemd timer 示例**（仓库内提供 `systemd/ptnook-health.service` 与 `systemd/ptnook-health.timer`，示例路径假设仓库在 `/opt/ptnook`）：
+
+```sh
+cd deploy/aliyun
+# 如仓库不在 /opt/ptnook，先修改 systemd/ptnook-health.service 里的路径
+sudo cp systemd/ptnook-health.service /etc/systemd/system/
+sudo cp systemd/ptnook-health.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ptnook-health.timer
+systemctl list-timers ptnook-health.timer
+journalctl -u ptnook-health.service -n 50 --no-pager   # 日志位置：systemd journal
+```
+
 ## 备份与恢复
 
 数据在命名卷 `ptnook_data`（固定卷名，不随 compose 项目名变化）；证书在 `ptnook_caddy_data`（可自动重新签发，通常无需备份）。
 
-**备份**（在服务器上执行，备份文件放在当前目录）：
+**备份**（在服务器上执行；建议先创建备份目录，每次更新/改配置前都备份）：
 
 ```sh
-docker run --rm -v ptnook_data:/data -v "$PWD":/backup alpine \
-  tar czf /backup/ptnook-data-$(date +%F).tar.gz -C /data .
+mkdir -p /var/backups/ptnook
+docker run --rm -v ptnook_data:/data -v /var/backups/ptnook:/backup alpine \
+  tar czf /backup/ptnook-data-$(date +%F-%H%M).tar.gz -C /data .
+ls -lh /var/backups/ptnook/   # 确认备份文件非空
 ```
 
 **恢复**（会覆盖当前数据，先停应用）：
 
 ```sh
 docker compose stop chatroom
-docker run --rm -v ptnook_data:/data -v "$PWD":/backup alpine \
-  sh -c 'rm -rf /data/* && tar xzf /backup/ptnook-data-YYYY-MM-DD.tar.gz -C /data && chown -R 1000:1000 /data'
+docker run --rm -v ptnook_data:/data -v /var/backups/ptnook:/backup alpine \
+  sh -c 'rm -rf /data/* && tar xzf /backup/ptnook-data-YYYY-MM-DD-HHMM.tar.gz -C /data && chown -R 1000:1000 /data'
 docker compose start chatroom
+./healthcheck.sh
 ```
 
-恢复后建议把备份文件下载到本地或其他机器保存，避免只留在同一台 ECS。
+恢复后检查房间历史/图片是否可读，并把备份文件下载到本地或其他机器保存，避免只留在同一台 ECS。备份文件可能包含聊天记录与图片账本，权限应按敏感数据保护（`chmod 600`）。
 
 ## 验证 HTTPS、WSS 与屏幕共享
 
@@ -187,10 +274,12 @@ cp .env.example .env
 # 编辑 .env：
 #   PTNOOK_SITE_ADDRESS=101.200.130.139   # 换成你的 ECS 公网 IP（IPv6 填裸地址，不带方括号）
 #   PTNOOK_ACME_EMAIL=you@example.com     # 仍必填：Let's Encrypt 账号邮箱
+chmod 600 .env
 docker compose config
 docker compose up -d --build
 docker compose logs -f --tail=100 caddy   # 看到使用公网 IP 模式 / certificate obtained successfully
 curl -I https://101.200.130.139
+./healthcheck.sh                          # 检查容器、HTTPS、/healthz、证书有效期与磁盘
 ```
 
 **前提与限制**
@@ -216,6 +305,7 @@ curl -I https://101.200.130.139
 
 - 应用内部仍是 Cloudflare 的本地开发服务器 `wrangler dev`（miniflare + workerd），靠 `wrangler` Docker 镜像中的单进程运行同一份 Worker/Durable Object 代码，**不是生产级服务器**。
 - 已知限制：单进程、无优雅关机、无多副本/高可用、无法水平扩容；镜像包含 devDependencies 偏大；Durable Object 状态依赖单机 `/data` 卷；无 TURN；v1 无监控/限流。适合内部或小团队，不建议直接承载公网大流量。
+- 宿主机上旧的 `ptnook` 容器（端口 `8089`）与本 compose 项目相互独立：**不要删除/停止该旧容器，除非所有者确认**；本项目的运维脚本与重启命令只操作 compose 中的 `chatroom` / `caddy`。
 - 完整架构确认、Cloudflare 专有 API 清单（`cloudflare:workers`、`DurableObject`、`WebSocketPair`、`ctx.acceptWebSocket`、`ctx.storage`、alarm、`CHAT_ROOM` binding）、数据面确认、迁移分层与成本/风险对比见仓库根 `README.md` 的「部署架构确认与迁移评估（阿里云自托管）」一节（保留并以此为准）。
 - 后续正式 Node.js/Go 重写范围（本次不包含）：
   1. 用 Node.js（Fastify/ws）或 Go 服务替换 `cloudflare:workers`/`DurableObject`/`WebSocketPair`/`ctx.acceptWebSocket`/`ctx.storage`/alarm；

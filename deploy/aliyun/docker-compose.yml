@@ -24,7 +24,13 @@ services:
     volumes:
       - ptnook_data:/data
     restart: unless-stopped
-    # 健康检查继承 Dockerfile 里的 HEALTHCHECK（探测 http://127.0.0.1:8080/）。
+    # 显式健康检查（与 Dockerfile HEALTHCHECK 等价），探测应用 /healthz，便于 docker compose ps 与运维脚本判断。
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     mem_limit: 1g
     cpus: 1.0
     logging:
@@ -64,6 +70,7 @@ services:
       retries: 3
     mem_limit: 256m
     cpus: 0.5
+    # 日志轮转：单容器最多 3 个 10MB 文件，避免磁盘被写满。
     logging:
       driver: json-file
       options:
