@@ -1,17 +1,53 @@
 // 浏览器端屏幕共享的纯逻辑（不依赖 DOM / WebRTC），便于在 vitest 中单测。
 // 页面通过动态 import("/screen.js") 加载；加载失败时屏幕共享禁用，聊天等不受影响。
 
+// 清晰度预设：maxEdge 为最长边上限（保持宽高比、不放大），jpegQuality 为编码质量。
+// 默认高清 1920×1080 / JPEG 0.75，明显优于旧版 1280×720 / 0.55；size 仅用于 UI 展示。
+export const SCREEN_QUALITY_PRESETS = Object.freeze([
+  Object.freeze({ id: "saver", label: "省流", size: "640×360", maxEdge: 640, jpegQuality: 0.4 }),
+  Object.freeze({ id: "standard", label: "标准", size: "1280×720", maxEdge: 1280, jpegQuality: 0.65 }),
+  Object.freeze({ id: "hd", label: "高清", size: "1920×1080", maxEdge: 1920, jpegQuality: 0.75 }),
+  Object.freeze({ id: "ultra", label: "超清", size: "2560×1440", maxEdge: 2560, jpegQuality: 0.8 }),
+]);
+export const DEFAULT_SCREEN_QUALITY = "hd";
+
+// 未知/非法 id 回退到默认高清，避免 localStorage 脏值导致异常。
+export function getScreenQualityPreset(id) {
+  for (const preset of SCREEN_QUALITY_PRESETS) {
+    if (preset.id === id) return preset;
+  }
+  for (const preset of SCREEN_QUALITY_PRESETS) {
+    if (preset.id === DEFAULT_SCREEN_QUALITY) return preset;
+  }
+  return SCREEN_QUALITY_PRESETS[0];
+}
+
+// 按源尺寸缩放到最长边上限内：保持宽高比、不放大；源尺寸缺失时退回上限尺寸。
+export function computeScreenFrameSize(sourceWidth, sourceHeight, maxEdge) {
+  const sw = Number.isFinite(sourceWidth) && sourceWidth > 0 ? sourceWidth : maxEdge;
+  const sh = Number.isFinite(sourceHeight) && sourceHeight > 0 ? sourceHeight : Math.round((maxEdge * 9) / 16);
+  const scale = Math.min(1, maxEdge / Math.max(sw, sh));
+  return {
+    width: Math.max(1, Math.round(sw * scale)),
+    height: Math.max(1, Math.round(sh * scale)),
+  };
+}
+
 export const SCREEN_CONFIG = Object.freeze({
-  maxWidth: 1280,
-  maxHeight: 720,
-  jpegQuality: 0.55,
+  maxEdge: 1920,
+  maxWidth: 1920,
+  maxHeight: 1080,
+  jpegQuality: 0.75,
   fps: 1,
   chunkSize: 16 * 1024,
   headerBytes: 8,
   maxBufferedAmount: 256 * 1024,
-  maxFrameBytes: 2 * 1024 * 1024,
+  // 512 片 × 16KB = 8MB 上限；留出余量容纳 2560 长边 / JPEG 0.8 的复杂画面。
+  maxFrameBytes: 6 * 1024 * 1024,
   maxChunks: 512,
   probeWidth: 64,
+  qualityStorageKey: "ptnook:screen:quality",
+  defaultQuality: DEFAULT_SCREEN_QUALITY,
   probeHeight: 36,
   blackPauseFrames: 3,
   stallPauseFrames: 12,

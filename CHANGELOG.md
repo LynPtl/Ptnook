@@ -2,6 +2,15 @@
 
 本项目无既有 CHANGELOG，自本次起按版本记录功能变更。
 
+## 2026-12-17 — 屏幕共享清晰度切换
+
+### 新增
+- 分享端状态条新增「清晰度」下拉（共享前或共享中可见、可切换）：省流 最长边 640 / JPEG 0.40、标准 1280 / JPEG 0.65、高清 1920 / JPEG 0.75（默认，1920×1080 级，明显优于旧版 1280×720 / JPEG 0.55）、超清 2560 / JPEG 0.80（源分辨率足够时 2560×1440 级，不放大源画面）；注明清晰度越高越耗本机 CPU 与上传带宽，不做强制限制。选择写入 `localStorage`（`ptnook:screen:quality`，失败时忽略）。
+- `public/screen.js` 新增纯逻辑 `SCREEN_QUALITY_PRESETS`、`getScreenQualityPreset`（未知值回退高清）、`computeScreenFrameSize`（保持宽高比、不放大、按最长边上限缩放、源尺寸缺失回退上限尺寸）；`SCREEN_CONFIG` 默认改为 `maxEdge: 1920 / JPEG 0.75`，`maxFrameBytes` 提升至 6MB 以容纳高画质帧，新增 `qualityStorageKey` / `defaultQuality`。
+- 共享中切换清晰度立即作用于下一帧及后续帧：重置去重状态并强制重编码一帧，不重建 PeerConnection、不影响观看端全屏/悬浮窗；新加入的观看者使用当前选中清晰度。帧头与信令协议不变，canvas 缩放使用 `imageSmoothingQuality = "high"`；观看端默认展示区放大到最大 1600px × 75vh，按图像自然比例渲染（`object-fit: contain`、`image-rendering: auto`），不拉伸、不强行缩到旧尺寸。
+- `test/screen.test.js` 新增清晰度预设、质量选择回退与缩放计算单测，并扩展页面集成断言；README 更新功能说明与双 profile 手动验证步骤。
+- 实测（本机 headless Chrome 合成画面，`canvas.toBlob` 中位数）：默认高清 1920×1080 / 0.75 在文字/网页类画面约 377KB、21ms/帧（1fps 约 3Mbps 上传），纯噪声最坏约 1.1MB、37ms/帧；超清 2560×1440 / 0.80 文字约 628KB、25ms/帧，纯噪声约 2.3MB、67ms/帧。默认保留 1920×1080 / 0.75，未下调。
+
 ## 2026-12-17 — 阿里云部署支持仅公网 IP 的 HTTPS/WSS（Let's Encrypt shortlived）
 
 ### 部署

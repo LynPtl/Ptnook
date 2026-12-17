@@ -89,10 +89,12 @@ Workers 与 Durable Objects 的免费额度足够自己人小范围使用。
 
 - 同一房间同一时间最多 1 个共享者，最多同时 4 个观看者；超限会收到明确错误。
 - 画面走 WebRTC P2P DataChannel，**不经过 Ptnook 服务器转发**：服务端 WebSocket 只负责房间内会话状态与 SDP/ICE 点对点信令，不接收、不存储、不写入聊天历史的任何 JPEG 帧。
-- 共享端用 `navigator.mediaDevices.getDisplayMedia({video:true})` 抓屏，不建立视频轨道；每秒把当前画面画到 canvas，缩放到最长边不超过 1280×720，压成 JPEG（质量 0.55、默认 1 fps），按 16KB 分片（8 字节头：frameId/chunkIndex/chunkCount）通过 DataChannel 发给每个观看者；每个观看者独立的 `RTCPeerConnection`，拥塞时只跳过该观看者当前帧。
-- 观看端只在点击【观看】后才创建 PeerConnection，只保留最新帧；支持在页面内拖动画面右下角调整大小、全屏观看、悬浮窗观看（优先使用 Document Picture-in-Picture API，不支持或打开失败时回退为页面内可拖拽、可调整大小的悬浮窗）；全屏/悬浮窗/停止观看均有明确按钮，停止共享或离开房间时一并清理播放窗口与全屏状态。
+- 共享端用 `navigator.mediaDevices.getDisplayMedia({video:true})` 抓屏，不建立视频轨道；每秒把当前画面画到 canvas，按当前清晰度预设缩放到最长边上限内（保持源宽高比、不放大，`imageSmoothingQuality = "high"`），压成 JPEG（默认 1 fps），按 16KB 分片（8 字节头：frameId/chunkIndex/chunkCount）通过 DataChannel 发给每个观看者；每个观看者独立的 `RTCPeerConnection`，拥塞时只跳过该观看者当前帧。
+- 清晰度预设（分享端状态条「清晰度」下拉，共享前或共享中均可切换，本浏览器选择记在 `localStorage`，失败时忽略）：省流 最长边 640 / JPEG 0.40、标准 1280 / JPEG 0.65、高清 1920 / JPEG 0.75（默认，1920×1080 级，明显优于旧版 1280×720 / 0.55）、超清 2560 / JPEG 0.80（源分辨率足够时 2560×1440 级；1080p 源不放大，仍为 1920×1080）。高清晰度会增加本机 CPU 与上传带宽占用，不做强制限制。共享中切换立即作用于下一帧及后续帧（强制编码一帧），不重建 PeerConnection、不改变观看端全屏/悬浮窗状态；新加入的观看者也使用当前选中的清晰度。帧头元数据与信令协议不变；默认帧缓冲上限提升到 6MB（512 分片 × 16KB = 8MB 内）以容纳高画质帧。
+- 观看端只在点击【观看】后才创建 PeerConnection，只保留最新帧；支持在页面内拖动画面右下角调整大小（默认展示区最大 1600px × 75vh）、全屏观看、悬浮窗观看（优先使用 Document Picture-in-Picture API，不支持或打开失败时回退为页面内可拖拽、可调整大小的悬浮窗）；全屏/悬浮窗/停止观看均有明确按钮，停止共享或离开房间时一并清理播放窗口与全屏状态。分辨率变化时仍按当前 JPEG 的自然宽高比等比显示（`object-fit: contain`，`image-rendering: auto`，不拉伸、不强制缩小到旧尺寸）。
 - STUN 默认使用 Cloudflare（`stun:stun.cloudflare.com:3478`），可通过 `SCREEN_STUN_URLS` 替换为国内/自建 STUN；**v1 不配置 TURN 中继**：严格 NAT/防火墙下可能连不上，观看端会显示连接失败/超时提示，而不是静默卡死。
 - 画面无变化时跳过发送；共享端检测到 `track.muted`、`readyState` 异常、连续黑帧或长时间无变化时自动暂停并提示「源窗口可能已最小化」，观看端保留最后一帧并显示暂停状态。支持手动暂停/恢复。
+- 默认高清（1920×1080 / JPEG 0.75）帧大小与耗时参考（本机 headless Chrome 合成画面，canvas `toBlob` 中位数）：文字/网页类画面约 377KB / 21ms（1 fps 约 3 Mbps 上传），纯噪声最坏情况约 1.1MB / 37ms；超清（2560×1440 / 0.80）文字约 628KB / 25ms、纯噪声约 2.3MB / 67ms。默认 6MB 帧上限（512 分片）可容纳；1 fps 下编码耗时很低，低配机器可手动降档。
 - **安全上下文要求**：浏览器抓屏只在 `https://` 或 `http://localhost` 下可用；局域网/公网访问必须通过 HTTPS/WSS 部署，否则【共享屏幕】会提示不支持/无法抓屏。
 
 ### 本地手动验证
@@ -103,7 +105,8 @@ Workers 与 Durable Objects 的免费额度足够自己人小范围使用。
 4. 在窗口 B 点【停止观看】，或窗口 A 点【停止共享】/关闭页面，另一端状态与观看人数应立即清理；窗口 A 还可暂停/恢复并观察窗口 B 的暂停提示。
 5. 观看端试试画面右下角拖拽调整大小、【全屏】、【悬浮窗】（画中画窗口可拖拽/调大小，或页面内悬浮窗可拖拽/调整大小/关闭）；再点【停止观看】或悬浮窗【关闭】，确认播放窗口和全屏状态都清理。
 6. 观看端点击右上角【离开】房间：共享端应继续共享且观看人数减一，不应结束会话或显示错误提示；新观看者仍可进入并点击【观看】。
-7. 打开浏览器 DevTools → Network → WS，确认只出现 `screen_*` 信令（`screen_start/watch/offer/answer/ice/state/stop/...`），没有大块 JPEG/二进制帧。
+7. 共享中在窗口 A 的「清晰度」下拉依次切到【省流】和【超清】：窗口 B 画面应在 1–2 秒内变糊/变清晰（不中断、不重连；处于全屏或悬浮窗时保持原状态）；刷新窗口 A 后应记住上次选择；新打开窗口 C 观看时也使用当前清晰度。切换前后观察 DevTools WS 仍无帧数据。默认【高清】（1920×1080 级 / JPEG 0.75）下观看端网页文字应明显比旧版 1280×720 / 0.55 清晰；如本机较卡可手动切到标准或省流。
+8. 打开浏览器 DevTools → Network → WS，确认只出现 `screen_*` 信令（`screen_start/watch/offer/answer/ice/state/stop/...`），没有大块 JPEG/二进制帧。
 
 ### 信令协议（WebSocket，均为 JSON）
 

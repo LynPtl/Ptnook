@@ -1434,6 +1434,9 @@ export function renderPage(imagesEnabled, stunUrls = ["stun:stun.cloudflare.com:
   #screenhint.err { color: #c00; }
   #screenbtns { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
   #screenbar button { padding: 5px 9px; font-size: 12px; }
+  #screenqualitywrap { display: inline-flex; align-items: center; gap: 4px; color: #234; }
+  #screenquality { padding: 4px 6px; font-size: 12px; border: 1px solid #c8d4ea; border-radius: 6px; background: #fff; }
+  #screenqualitynote { color: #7a869a; font-size: 11px; }
   #screenview { display: none; background: #111; color: #fff; padding: 8px 12px; border-bottom: 1px solid #333; }
   #screenview:fullscreen { display: flex !important; flex-direction: column; width: 100vw; height: 100vh; padding: 12px; background: #000; }
   #screenviewhead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 6px; }
@@ -1442,8 +1445,8 @@ export function renderPage(imagesEnabled, stunUrls = ["stun:stun.cloudflare.com:
   #screenviewhead button:hover { background: #555; }
   #screenviewstatus { color: #ddd; }
   #screenviewstatus.err { color: #ff9b8f; }
-  #screenviewstage { display: flex; justify-content: center; align-items: center; background: #000; border: 1px solid #333; border-radius: 6px; width: min(100%, 960px); height: 50vh; min-width: 240px; min-height: 160px; max-width: 100%; max-height: 75vh; margin: 0 auto; overflow: hidden; resize: both; }
-  #screenframe { display: none; width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; }
+  #screenviewstage { display: flex; justify-content: center; align-items: center; background: #000; border: 1px solid #333; border-radius: 6px; width: min(100%, 1600px); height: min(75vh, 900px); min-width: 240px; min-height: 160px; max-width: 100%; max-height: 75vh; margin: 0 auto; overflow: hidden; resize: both; }
+  #screenframe { display: none; width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; image-rendering: auto; }
   #screenview:fullscreen #screenviewstage { flex: 1; width: 100%; height: auto; max-width: none; max-height: none; min-height: 0; resize: none; margin: 0; }
   #screenview:fullscreen #screenframe { width: 100%; height: 100%; max-width: none; max-height: none; }
   #screenviewhint { color: #aaa; font-size: 12px; margin-top: 4px; }
@@ -1455,7 +1458,7 @@ export function renderPage(imagesEnabled, stunUrls = ["stun:stun.cloudflare.com:
   #screenfloathead button { padding: 4px 8px; font-size: 12px; background: #444; }
   #screenfloathead button:hover { background: #555; }
   #screenfloatbody { flex: 1; min-height: 0; background: #000; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-  #screenfloatimg { display: none; width: 100%; height: 100%; object-fit: contain; }
+  #screenfloatimg { display: none; width: 100%; height: 100%; object-fit: contain; image-rendering: auto; }
 </style>
 </head>
 <body>
@@ -1477,6 +1480,11 @@ export function renderPage(imagesEnabled, stunUrls = ["stun:stun.cloudflare.com:
     <div id="screenbar">
       <span id="screenstatus">屏幕共享：未开始</span>
       <span id="screenhint"></span>
+      <span id="screenqualitywrap" title="清晰度越高，本机 CPU 与上传带宽占用越大">
+        <label for="screenquality">清晰度：</label>
+        <select id="screenquality" aria-label="屏幕共享清晰度"></select>
+        <span id="screenqualitynote">（越高越耗 CPU / 带宽）</span>
+      </span>
       <span id="screenbtns">
         <button id="screenstart" type="button">共享屏幕</button>
         <button id="screenwatch" type="button" style="display:none">观看</button>
@@ -1548,14 +1556,26 @@ try {
 (function () {
   var room, nick, ws, reconnectDelay = 500, manualClose = false, reconnectTimer = null, pendingDivider = false, lastHintAt = 0;
   var $ = function (id) { return document.getElementById(id); };
+  var SCREEN_QUALITY_FALLBACK = { id: "hd", label: "高清", size: "1920×1080", maxEdge: 1920, jpegQuality: 0.75 };
+  function readQualityPreference() {
+    try { return localStorage.getItem("ptnook:screen:quality") || ""; } catch (_) { return ""; }
+  }
+  function writeQualityPreference(id) {
+    try { localStorage.setItem("ptnook:screen:quality", id); } catch (_) {}
+  }
+  function currentQualityPreset() {
+    if (screenLib) return screenLib.getScreenQualityPreset(screenShare.quality);
+    return SCREEN_QUALITY_FALLBACK;
+  }
   var screenPeerId = null;
   var screenShare = {
     state: null, role: null, pendingWatch: null, shareStarting: false,
     error: "", localHint: "",
     stream: null, track: null, video: null,
     captureCanvas: null, captureCtx: null, probeCanvas: null, probeCtx: null,
-    timer: null, capturing: false, frameId: 0,
+    timer: null, capturing: false, frameId: 0, forceFrame: false,
     lastHash: null, unchanged: 0, black: 0,
+    quality: readQualityPreference(),
     paused: false, pauseKind: null, pauseReason: null,
     peers: {},
     viewer: null,
@@ -2032,6 +2052,13 @@ try {
     $("screenpause").style.display = (iAmHost && !st.paused) ? "" : "none";
     $("screenresume").style.display = (iAmHost && st.paused) ? "" : "none";
     $("screenunwatch").style.display = iAmViewer ? "" : "none";
+    var qualityWrap = $("screenqualitywrap");
+    if (qualityWrap) {
+      // 仅在共享者或尚未开始共享时显示；观看他人共享时隐藏。
+      qualityWrap.style.display = (iAmHost || (!active && !iAmViewer)) ? "" : "none";
+    }
+    var qualitySelect = $("screenquality");
+    if (qualitySelect) qualitySelect.value = currentQualityPreset().id;
     if (iAmViewer) {
       $("screenview").style.display = "block";
       var vs = "正在连接共享端…";
@@ -2061,6 +2088,7 @@ try {
     screenShare.unchanged = 0;
     screenShare.black = 0;
     screenShare.capturing = false;
+    screenShare.forceFrame = false;
   }
   function closeHostPeer(peerId) {
     var p = screenShare.peers[peerId];
@@ -2101,6 +2129,7 @@ try {
     screenShare.probeCanvas = null;
     screenShare.probeCtx = null;
     screenShare.capturing = false;
+    screenShare.forceFrame = false;
     screenShare.lastHash = null;
     screenShare.unchanged = 0;
     screenShare.black = 0;
@@ -2315,17 +2344,21 @@ try {
       setHostPaused(true, "源窗口可能已最小化", "source");
       return;
     }
-    if (screenShare.unchanged > 0 && !needsFrame) return;
-    var vw = video.videoWidth || cfg.maxWidth;
-    var vh = video.videoHeight || cfg.maxHeight;
-    var scale = Math.min(1, cfg.maxWidth / vw, cfg.maxHeight / vh);
-    var cw = Math.max(1, Math.round(vw * scale));
-    var ch = Math.max(1, Math.round(vh * scale));
+    if (screenShare.unchanged > 0 && !needsFrame && !screenShare.forceFrame) return;
+    var quality = currentQualityPreset();
+    var vw = video.videoWidth || 0;
+    var vh = video.videoHeight || 0;
+    var size = screenLib.computeScreenFrameSize(vw, vh, quality.maxEdge);
+    var cw = size.width;
+    var ch = size.height;
     if (screenShare.captureCanvas.width !== cw) screenShare.captureCanvas.width = cw;
     if (screenShare.captureCanvas.height !== ch) screenShare.captureCanvas.height = ch;
+    // 尺寸变化会重置 canvas 上下文状态，因此每帧确保高质量平滑缩放。
+    if (screenShare.captureCtx.imageSmoothingQuality !== "high") screenShare.captureCtx.imageSmoothingQuality = "high";
     try {
       screenShare.captureCtx.drawImage(video, 0, 0, cw, ch);
     } catch (_) { return; }
+    screenShare.forceFrame = false;
     screenShare.capturing = true;
     var frameId = screenShare.frameId;
     screenShare.frameId = (screenShare.frameId + 1) >>> 0;
@@ -2353,7 +2386,20 @@ try {
           }
         }
       }).catch(function () { screenShare.capturing = false; });
-    }, "image/jpeg", cfg.jpegQuality);
+    }, "image/jpeg", quality.jpegQuality);
+  }
+  function setScreenQuality(id) {
+    var preset = screenLib ? screenLib.getScreenQualityPreset(id) : SCREEN_QUALITY_FALLBACK;
+    if (preset.id === screenShare.quality) return;
+    screenShare.quality = preset.id;
+    writeQualityPreference(preset.id);
+    // 下一帧起按新清晰度编码：重置去重状态并强制编码一帧（不重连、不重建 PeerConnection）。
+    screenShare.lastHash = null;
+    screenShare.unchanged = 0;
+    screenShare.black = 0;
+    screenShare.forceFrame = true;
+    for (var pid in screenShare.peers) screenShare.peers[pid].needsFrame = true;
+    if (screenShare.role === "host" && !screenShare.paused) captureTick();
   }
   function flushHostCandidates(peer) {
     var list = peer.pendingCandidates || [];
@@ -2804,6 +2850,22 @@ try {
   $("screenpause").onclick = function () { setHostPaused(true, null, "manual"); };
   $("screenresume").onclick = function () { setHostPaused(false, null, null); };
   $("screenunwatch").onclick = stopWatching;
+  (function initScreenQualityUi() {
+    var sel = $("screenquality");
+    if (!sel) return;
+    var presets = screenLib ? screenLib.SCREEN_QUALITY_PRESETS : [SCREEN_QUALITY_FALLBACK];
+    for (var i = 0; i < presets.length; i++) {
+      var p = presets[i];
+      var opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.label + "（" + p.size + "）";
+      opt.title = p.label + "：最长边 " + p.maxEdge + "px，JPEG " + p.jpegQuality;
+      sel.appendChild(opt);
+    }
+    screenShare.quality = currentQualityPreset().id;
+    sel.value = screenShare.quality;
+    sel.onchange = function () { setScreenQuality(sel.value); };
+  })();
   $("screenviewstop").onclick = stopWatching;
   $("screenfullscreen").onclick = requestScreenFullscreen;
   $("screenfloat").onclick = toggleScreenFloat;

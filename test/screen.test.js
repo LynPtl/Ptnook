@@ -10,7 +10,16 @@ import {
   inactiveScreenState,
   screenStateMsg,
 } from "../src/screen.js";
-import { SCREEN_CONFIG, chunkFrame, FrameReassembler, probeFrame } from "../public/screen.js";
+import {
+  SCREEN_CONFIG,
+  SCREEN_QUALITY_PRESETS,
+  DEFAULT_SCREEN_QUALITY,
+  getScreenQualityPreset,
+  computeScreenFrameSize,
+  chunkFrame,
+  FrameReassembler,
+  probeFrame,
+} from "../public/screen.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -64,13 +73,67 @@ function waitMsg(ctx, from, type, timeout = 2000) {
 }
 
 describe("屏幕分片协议（前端纯逻辑）", () => {
-  it("配置：1280x720、JPEG 0.55、1fps、16KB 分片、Cloudflare STUN", () => {
-    expect(SCREEN_CONFIG.maxWidth).toBe(1280);
-    expect(SCREEN_CONFIG.maxHeight).toBe(720);
-    expect(SCREEN_CONFIG.jpegQuality).toBe(0.55);
+  it("配置：默认高清 1920x1080、JPEG 0.75、1fps、16KB 分片、Cloudflare STUN", () => {
+    expect(SCREEN_CONFIG.maxEdge).toBe(1920);
+    expect(SCREEN_CONFIG.maxWidth).toBe(1920);
+    expect(SCREEN_CONFIG.maxHeight).toBe(1080);
+    expect(SCREEN_CONFIG.jpegQuality).toBe(0.75);
     expect(SCREEN_CONFIG.fps).toBe(1);
     expect(SCREEN_CONFIG.chunkSize).toBe(16 * 1024);
+    expect(SCREEN_CONFIG.maxFrameBytes).toBeGreaterThanOrEqual(6 * 1024 * 1024);
     expect(SCREEN_CONFIG.iceServers[0].urls).toContain("stun.cloudflare.com");
+  });
+
+  it("清晰度预设：覆盖省流/标准/高清/超清，默认高清 1920x1080 / JPEG 0.75 优于旧版 1280x720 / 0.55", () => {
+    expect(DEFAULT_SCREEN_QUALITY).toBe("hd");
+    expect(SCREEN_QUALITY_PRESETS.map((p) => p.id)).toEqual(["saver", "standard", "hd", "ultra"]);
+    expect(SCREEN_QUALITY_PRESETS.map((p) => [p.label, p.size, p.maxEdge, p.jpegQuality])).toEqual([
+      ["省流", "640×360", 640, 0.4],
+      ["标准", "1280×720", 1280, 0.65],
+      ["高清", "1920×1080", 1920, 0.75],
+      ["超清", "2560×1440", 2560, 0.8],
+    ]);
+    const def = getScreenQualityPreset("hd");
+    expect(def.maxEdge).toBeGreaterThan(1280);
+    expect(def.jpegQuality).toBeGreaterThan(0.55);
+    expect(SCREEN_CONFIG.maxEdge).toBe(def.maxEdge);
+    expect(SCREEN_CONFIG.maxWidth).toBe(1920);
+    expect(SCREEN_CONFIG.maxHeight).toBe(1080);
+    expect(SCREEN_CONFIG.jpegQuality).toBe(def.jpegQuality);
+  });
+
+  it("质量选择：已知 id 返回对应预设，未知/空值回退高清", () => {
+    expect(getScreenQualityPreset("saver").jpegQuality).toBe(0.4);
+    expect(getScreenQualityPreset("standard").maxEdge).toBe(1280);
+    expect(getScreenQualityPreset("standard").jpegQuality).toBe(0.65);
+    expect(getScreenQualityPreset("ultra").maxEdge).toBe(2560);
+    expect(getScreenQualityPreset("ultra").jpegQuality).toBe(0.8);
+    expect(getScreenQualityPreset("hd").maxEdge).toBe(1920);
+    expect(getScreenQualityPreset("")).toEqual(getScreenQualityPreset("hd"));
+    expect(getScreenQualityPreset("4k")).toEqual(getScreenQualityPreset("hd"));
+    expect(getScreenQualityPreset(null)).toEqual(getScreenQualityPreset("hd"));
+    expect(getScreenQualityPreset(undefined)).toEqual(getScreenQualityPreset("hd"));
+  });
+
+  it("缩放计算：保持宽高比、不放大，最长边不超过所选预设上限", () => {
+    // 16:9 大屏按预设最长边缩放
+    expect(computeScreenFrameSize(3840, 2160, 640)).toEqual({ width: 640, height: 360 });
+    expect(computeScreenFrameSize(3840, 2160, 1280)).toEqual({ width: 1280, height: 720 });
+    expect(computeScreenFrameSize(3840, 2160, 1920)).toEqual({ width: 1920, height: 1080 });
+    expect(computeScreenFrameSize(3840, 2160, 2560)).toEqual({ width: 2560, height: 1440 });
+    // 不放大超过源尺寸：1080p 源选超清仍保持 1920x1080
+    expect(computeScreenFrameSize(1920, 1080, 2560)).toEqual({ width: 1920, height: 1080 });
+    expect(computeScreenFrameSize(320, 180, 640)).toEqual({ width: 320, height: 180 });
+    expect(computeScreenFrameSize(640, 360, 1920)).toEqual({ width: 640, height: 360 });
+    // 非 16:9：最长边受限，保持宽高比
+    expect(computeScreenFrameSize(1080, 1920, 1280)).toEqual({ width: 720, height: 1280 });
+    expect(computeScreenFrameSize(1080, 1920, 1920)).toEqual({ width: 1080, height: 1920 });
+    expect(computeScreenFrameSize(2560, 1080, 1920)).toEqual({ width: 1920, height: 810 });
+    expect(computeScreenFrameSize(1600, 1200, 1280)).toEqual({ width: 1280, height: 960 });
+    expect(computeScreenFrameSize(1600, 1200, 1920)).toEqual({ width: 1600, height: 1200 });
+    // 源尺寸缺失时退回上限尺寸（16:9）
+    expect(computeScreenFrameSize(0, 0, 1920)).toEqual({ width: 1920, height: 1080 });
+    expect(computeScreenFrameSize(undefined, undefined, 640)).toEqual({ width: 640, height: 360 });
   });
 
   it("chunkFrame 写入 frameId/chunkIndex/chunkCount 头，可重组回原字节", () => {
@@ -317,6 +380,13 @@ describe("ChatRoom 屏幕共享集成", () => {
     const html = await (await SELF.fetch("https://example.com/")).text();
     expect(html).toContain('id="screenbar"');
     expect(html).toContain('id="screenstart"');
+    expect(html).toContain('id="screenquality"');
+    expect(html).toContain("ptnook:screen:quality");
+    expect(html).toContain("computeScreenFrameSize");
+    expect(html).toContain("getScreenQualityPreset");
+    expect(html).toContain('imageSmoothingQuality = "high"');
+    expect(html).toContain("width: min(100%, 1600px)");
+    expect(html).toContain("image-rendering: auto");
     expect(html).toContain('id="screenwatch"');
     expect(html).toContain('id="screenstop"');
     expect(html).toContain('id="screenresume"');
