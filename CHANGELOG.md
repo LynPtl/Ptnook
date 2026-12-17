@@ -2,6 +2,21 @@
 
 本项目无既有 CHANGELOG，自本次起按版本记录功能变更。
 
+## 2026-12-17 — P2P 截屏推送式屏幕共享
+
+### 新增
+- `src/screen.js`：房间内屏幕共享状态机（单共享者、最多 4 观看者、暂停状态、过期 session 校验）与点对点信令路由；只接受 `screen_*` 白名单消息，校验 SDP/ICE 大小，拒绝画面帧。
+- `src/worker.js`：`ChatRoom` 内存会话与连接级唯一 `peerId`；`webSocketMessage`/`webSocketClose` 接入屏幕信令、断线清理、观众加入/离开通知；页面新增共享状态条、观看区域、开始/观看/停止/暂停/恢复按钮及浏览器逻辑。
+- `public/screen.js`：浏览器端纯逻辑（16KB 二进制分片与 8 字节头重组、只保留最新帧、64×36 采样指纹与黑帧检测）；页面经动态 `import("/screen.js")` 加载，失败不影响聊天。
+- `test/screen.test.js`：23 个用例覆盖状态机、分片重组、黑帧检测、单共享者、观众上限、迟到观看者、停止/断线清理、点对点信令不广播、越权/非法消息/超大消息/画面帧拒绝、无 peer 连接与频率限制，以及 hibernation attachment 恢复。
+- 共享端 `getDisplayMedia({video:true})` → canvas（最长边 1280×720）→ JPEG 0.55 / 1 fps → 每 viewer 独立 `RTCPeerConnection` + DataChannel；`bufferedAmount` 过高只跳过该 viewer 当前帧；无变化/黑帧/静音/轨道结束自动暂停，观看端保留最后一帧并显示暂停/错误状态。
+- STUN 使用 `stun:stun.cloudflare.com:3478`；v1 不配置 TURN，P2P 失败/超时给观看端明确提示。
+- README 新增「屏幕共享（P2P，可选）」：本地双窗口手动验证步骤、信令协议、HTTPS 要求与已知限制。
+
+### 说明
+- 服务端不接收/不转发/不保存任何画面帧；会话只放 Durable Object 内存，并临时镜像在共享者 WebSocket attachment 中以跨 hibernation 恢复（不写 storage、不落盘），服务重启/连接全部断开/空房 alarm 后清空。聊天/牌桌/图片协议保持兼容。
+- 浏览器抓屏要求安全上下文：`localhost` 可直接测试，局域网/公网需要 HTTPS/WSS。
+
 ## 2026-11-17 — Docker 自托管（可选）
 
 ### 新增

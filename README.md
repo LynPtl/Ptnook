@@ -81,3 +81,36 @@ Workers 与 Durable Objects 的免费额度足够自己人小范围使用。
 - 切走窗口再切回（或重新进房）时，会在第一条未读消息前显示「以下是新消息」分隔线并自动定位（记录在本浏览器本地，按房间区分）。
 - 斗地主：在聊天框输入 `/ddz` 发起，另外两人点【加入牌桌】，满 3 人开局。抢地主、出牌、结算与累计分都在聊天流里显示，自己的手牌显示在输入框上方，点牌选中后点【出牌】或【过】。散桌/退出会清零累计分，「再来一局」则保留累计分继续算账。
 - 德州扑克：在聊天框输入 `/poker` 发起牌桌，另外 1~2 人点【加入牌桌】（2~3 人），点【下一手】开局。小盲 0.5bb、大盲 1bb，每人初始 50bb，No-Limit 玩法（过牌/跟注/下注/加注/弃牌/全下），完整主池+边池结算，摊牌 7 选 5 比大小。筹码输光可在手间点【buy-in】领 50bb 复活。自己的底牌只在自己视角显示，牌桌状态与进展全桌可见。一个房间同一时刻只跑一种桌游（斗地主或德州）。
+
+## 屏幕共享（P2P，可选）
+
+房间内成员可以共享自己的屏幕/窗口/标签页，其他成员按需观看。
+
+- 同一房间同一时间最多 1 个共享者，最多同时 4 个观看者；超限会收到明确错误。
+- 画面走 WebRTC P2P DataChannel，**不经过 Ptnook 服务器转发**：服务端 WebSocket 只负责房间内会话状态与 SDP/ICE 点对点信令，不接收、不存储、不写入聊天历史的任何 JPEG 帧。
+- 共享端用 `navigator.mediaDevices.getDisplayMedia({video:true})` 抓屏，不建立视频轨道；每秒把当前画面画到 canvas，缩放到最长边不超过 1280×720，压成 JPEG（质量 0.55、默认 1 fps），按 16KB 分片（8 字节头：frameId/chunkIndex/chunkCount）通过 DataChannel 发给每个观看者；每个观看者独立的 `RTCPeerConnection`，拥塞时只跳过该观看者当前帧。
+- 观看端只在点击【观看】后才创建 PeerConnection，只保留最新帧；停止观看或共享结束后会关闭连接、清理画面。
+- STUN 使用 Cloudflare（`stun:stun.cloudflare.com:3478`），**v1 不配置 TURN 中继**：严格 NAT/防火墙下可能连不上，观看端会显示连接失败/超时提示，而不是静默卡死。
+- 画面无变化时跳过发送；共享端检测到 `track.muted`、`readyState` 异常、连续黑帧或长时间无变化时自动暂停并提示「源窗口可能已最小化」，观看端保留最后一帧并显示暂停状态。支持手动暂停/恢复。
+- **安全上下文要求**：浏览器抓屏只在 `https://` 或 `http://localhost` 下可用；局域网/公网访问必须通过 HTTPS/WSS 部署，否则【共享屏幕】会提示不支持/无法抓屏。
+
+### 本地手动验证
+
+1. `npm install && npm run dev`，用 `http://localhost:8787`（或 wrangler 提示的地址）。
+2. 开两个独立浏览器窗口（普通窗口 + 无痕窗口，或两个不同浏览器 profile），进入同一个房间、用不同昵称。
+3. 窗口 A 点【共享屏幕】并选择屏幕/窗口/标签页；窗口 B 应看到「A 正在共享屏幕」和【观看】按钮，点击后出现画面；窗口 A 显示「1 人观看」。
+4. 在窗口 B 点【停止观看】，或窗口 A 点【停止共享】/关闭页面，另一端状态与观看人数应立即清理；窗口 A 还可暂停/恢复并观察窗口 B 的暂停提示。
+5. 打开浏览器 DevTools → Network → WS，确认只出现 `screen_*` 信令（`screen_start/watch/offer/answer/ice/state/stop/...`），没有大块 JPEG/二进制帧。
+
+### 信令协议（WebSocket，均为 JSON）
+
+客户端 → 服务端：`screen_start`、`screen_stop`、`screen_watch`、`screen_leave`、`screen_status`（暂停/恢复，仅共享者）、`screen_offer`、`screen_answer`、`screen_ice`（后三者携带 `to`/`sessionId`，由服务端只转发给指定 peer）。
+服务端 → 客户端：`screen_hello`（连接级 peerId）、`screen_state`（广播当前共享状态/观看人数/暂停状态）、`screen_viewer_joined`/`screen_viewer_left`（只通知共享者）、`screen_ended`（通知观看者共享结束）、`screen_error`（仅发给操作者）。
+服务端不接受 `screen_frame`，不转发任何画面数据；会话只存在 Durable Object 内存中（并临时镜像在共享者 WebSocket attachment 里以跨 hibernation 恢复，不写入 storage），服务重启/连接断开/房间清空后状态自然清空。
+
+### 已知限制
+
+- 无 TURN：对称 NAT/严格企业防火墙下 P2P 可能失败，此时显示错误提示。
+- 被共享的单个窗口最小化时，部分浏览器只会给出黑帧或冻结帧，共享端会暂停发送并提示；观看端保留最后一帧。
+- 抓屏需要 HTTPS（`localhost` 除外）；本仓库只提供应用代码，不负责部署 TLS。
+- 只传视频画面，不传系统音频；不提供远程控制。

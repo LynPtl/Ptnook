@@ -3,6 +3,14 @@ import { sanitizeNick, parseInbound, chatMsg, systemMsg, presenceMsg, historyMsg
 import { createImageClient, extractImageIds, isAllowedImageType } from "./images.js";
 import { makeDeck, deal, sortCards, resolveBids, identifyPlay, beats, computeScores, enumerateLegalPlays, pickHint, chooseHint } from "./ddz.js";
 import { makeDeck as makePokerDeck, derivePositions, validateAction, evaluateHand, compareHands, buildPots } from "./holdem.js";
+import {
+  ScreenShareSession,
+  SCREEN_CLIENT_TYPES,
+  SCREEN_WIRE_MAX_CHARS,
+  SCREEN_RATE_WINDOW_MS,
+  SCREEN_RATE_MAX,
+  screenStateMsg,
+} from "./screen.js";
 // 注意：不再 import renderMd。前端经 /markdown.js 的 ES module import 引入，
 // 服务端无需持有它（public/markdown.js 是唯一源）。
 
@@ -12,18 +20,24 @@ export class ChatRoom extends DurableObject {
     this.ctx = ctx;
     // 图床客户端：配置全在环境变量里，未配置时 enabled=false，图片功能静默不可用。
     this.imageClient = createImageClient(env);
+    // 屏幕共享会话只存内存，不落盘；服务重启即清空。
+    this.screenShare = new ScreenShareSession();
+    this.screenRates = new Map();
     // 从 hibernation 恢复：无需额外 sessions map，用 ctx.getWebSockets() 即可
   }
 
   async fetch(request) {
     const url = new URL(request.url);
     const nick = sanitizeNick(url.searchParams.get("nick"));
+    // 休眠恢复：内存会话可能已丢，先从现有 WebSocket attachment 重建。
+    this.ensureScreenSession();
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
+    const peerId = crypto.randomUUID();
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ nick });
+    server.serializeAttachment({ nick, peerId });
 
     // 有人进来：取消待定的空房清除闹钟
     await this.ctx.storage.deleteAlarm();
@@ -31,6 +45,11 @@ export class ChatRoom extends DurableObject {
     // 先给新连接单独推送历史，再广播加入
     const history = (await this.ctx.storage.get("history")) || [];
     server.send(historyMsg(history));
+    // 屏幕共享用独立的 peerId 做点对点信令，避免同昵称多开时串线。
+    try { server.send(JSON.stringify({ type: "screen_hello", peerId })); } catch {}
+    if (this.screenShare.active) {
+      try { server.send(screenStateMsg(this.screenShare)); } catch {}
+    }
 
     // 若房间有可加入的等待牌局，后来者也需要看到招募条；在座玩家额外标记 resumed 并补手牌。
     const g = await this.getGame();
@@ -61,8 +80,18 @@ export class ChatRoom extends DurableObject {
 
   async webSocketMessage(ws, message) {
     if (typeof message !== "string") return;
+    // 聊天文本上限 2000 字（约 8KB UTF-8），屏幕信令上限 32K 字符；超过直接拒绝，避免大 body 解析。
+    if (message.length > 64 * 1024) {
+      const att = ws.deserializeAttachment() || {};
+      if (att.peerId) this.screenError(ws, "消息过大");
+      return;
+    }
     let obj = null;
     try { obj = JSON.parse(message); } catch {}
+    if (obj && typeof obj.type === "string" && obj.type.startsWith("screen_")) {
+      await this.handleScreen(ws, message, obj);
+      return;
+    }
     if (obj && typeof obj.type === "string" && obj.type.startsWith("ddz_")) {
       await this.handleDdz(ws, obj);
       return;
@@ -83,6 +112,8 @@ export class ChatRoom extends DurableObject {
   async webSocketClose(ws, code, reason, wasClean) {
     const att = ws.deserializeAttachment() || {};
     const nick = att.nick || "访客";
+    this.endScreenForDisconnect(att.peerId, att);
+    if (att.peerId) this.screenRates.delete(att.peerId);
     try {
       ws.close(code, reason);
     } catch {}
@@ -102,6 +133,8 @@ export class ChatRoom extends DurableObject {
   async alarm() {
     // 有人已经回来（重连），保留一切，等下一次空闲。
     if (this.ctx.getWebSockets().length !== 0) return;
+    this.screenShare = new ScreenShareSession();
+    this.screenRates.clear();
     await this.purgeImages();
     await this.ctx.storage.delete("history");
     await this.ctx.storage.delete("ddz");
@@ -213,6 +246,229 @@ export class ChatRoom extends DurableObject {
       try {
         ws.send(data);
       } catch {}
+    }
+  }
+
+  // ===== 屏幕共享：仅状态机与 WebRTC 点对点信令 =====
+  // 画面帧走 P2P DataChannel，不经过这里；服务端不接收、不转发、不存储任何 JPEG。
+  allowScreenRate(peerId) {
+    const now = Date.now();
+    let r = this.screenRates.get(peerId);
+    if (!r || now - r.start >= SCREEN_RATE_WINDOW_MS) {
+      r = { start: now, n: 0 };
+      this.screenRates.set(peerId, r);
+    }
+    if (r.n >= SCREEN_RATE_MAX) return false;
+    r.n += 1;
+    return true;
+  }
+
+  screenError(ws, text) {
+    try { ws.send(JSON.stringify({ type: "screen_error", text })); } catch {}
+  }
+
+  wsByPeerId(peerId) {
+    if (!peerId) return null;
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() || {};
+      if (att.peerId === peerId) return ws;
+    }
+    return null;
+  }
+
+  sendToPeer(peerId, obj) {
+    const ws = this.wsByPeerId(peerId);
+    if (!ws) return false;
+    try {
+      ws.send(JSON.stringify(obj));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  screenAttachment(ws) {
+    try { return ws.deserializeAttachment() || {}; } catch { return {}; }
+  }
+
+  // WebSocket attachment 随连接一起跨 hibernation 保留，但服务重启/断线后消失。
+  // 会话元数据只备份在共享者连接的 attachment 里，不写入 storage、不落盘。
+  syncHostScreenAttachment() {
+    const s = this.screenShare;
+    if (!s.active) return;
+    const hostWs = this.wsByPeerId(s.hostPeerId);
+    if (!hostWs) return;
+    const att = this.screenAttachment(hostWs);
+    att.screenSession = {
+      sessionId: s.sessionId,
+      startedAt: s.startedAt,
+      paused: s.paused,
+      pauseReason: s.pauseReason,
+      viewers: [...s.viewers.values()].map((v) => ({ peerId: v.peerId, nick: v.nick })),
+    };
+    try { hostWs.serializeAttachment(att); } catch {}
+  }
+
+  clearHostScreenAttachment(hostPeerId) {
+    const hostWs = this.wsByPeerId(hostPeerId);
+    if (!hostWs) return;
+    const att = this.screenAttachment(hostWs);
+    if (!att.screenSession) return;
+    delete att.screenSession;
+    try { hostWs.serializeAttachment(att); } catch {}
+  }
+
+  ensureScreenSession(closingWs = null, closingAtt = null) {
+    if (this.screenShare.active) return;
+    const sockets = this.ctx.getWebSockets();
+    const live = new Set();
+    for (const ws of sockets) {
+      const att = this.screenAttachment(ws);
+      if (att.peerId) live.add(att.peerId);
+    }
+    const candidates = [];
+    if (closingAtt && closingAtt.screenSession) candidates.push({ ws: closingWs, att: closingAtt });
+    for (const ws of sockets) {
+      const att = this.screenAttachment(ws);
+      if (att.screenSession) candidates.push({ ws, att });
+    }
+    for (const { att } of candidates) {
+      if (!att || !att.peerId || !att.screenSession) continue;
+      const saved = att.screenSession;
+      const savedViewers = Array.isArray(saved.viewers) ? saved.viewers : [];
+      if (!this.screenShare.restore(att.peerId, att.nick, saved, live)) continue;
+      // 休眠期间掉线的 viewer 从会话里剔除，通知共享者关闭对应 PeerConnection。
+      const dropped = savedViewers.filter((v) => v && v.peerId && !this.screenShare.viewers.has(v.peerId));
+      if (dropped.length) {
+        for (const v of dropped) {
+          this.sendToPeer(this.screenShare.hostPeerId, {
+            type: "screen_viewer_left",
+            sessionId: this.screenShare.sessionId,
+            viewer: { peerId: v.peerId, nick: typeof v.nick === "string" ? v.nick : "访客" },
+          });
+        }
+        this.syncHostScreenAttachment();
+        this.broadcast(screenStateMsg(this.screenShare));
+      }
+      return;
+    }
+  }
+
+  endScreenWithReason(ended, reason) {
+    this.clearHostScreenAttachment(ended.hostPeerId);
+    for (const viewer of ended.viewers) {
+      this.sendToPeer(viewer.peerId, { type: "screen_ended", sessionId: ended.sessionId, reason });
+    }
+    this.broadcast(screenStateMsg(this.screenShare));
+  }
+
+  endScreenForDisconnect(peerId, closingAtt = null) {
+    if (!peerId) return;
+    this.ensureScreenSession(null, closingAtt);
+    const s = this.screenShare;
+    if (!s.active) return;
+    if (s.hostPeerId === peerId) {
+      const ended = s.end();
+      this.endScreenWithReason(ended, "host_left");
+      return;
+    }
+    if (s.viewers.has(peerId)) {
+      const res = s.leave(peerId);
+      if (!res.ok) return;
+      this.syncHostScreenAttachment();
+      this.sendToPeer(s.hostPeerId, {
+        type: "screen_viewer_left",
+        sessionId: res.state.sessionId,
+        viewer: res.viewer,
+      });
+      this.broadcast(screenStateMsg(s));
+    }
+  }
+
+  async handleScreen(ws, raw, obj) {
+    const att = ws.deserializeAttachment() || {};
+    const peerId = att.peerId;
+    const nick = att.nick || "访客";
+    if (!peerId) {
+      this.screenError(ws, "未加入房间");
+      return;
+    }
+    if (raw.length > SCREEN_WIRE_MAX_CHARS) {
+      this.screenError(ws, "消息过大");
+      return;
+    }
+    if (!this.allowScreenRate(peerId)) {
+      this.screenError(ws, "操作过于频繁，请稍后再试");
+      return;
+    }
+    if (!SCREEN_CLIENT_TYPES.has(obj.type)) {
+      this.screenError(ws, "未知屏幕共享消息");
+      return;
+    }
+    this.ensureScreenSession();
+    const s = this.screenShare;
+
+    if (obj.type === "screen_start") {
+      const res = s.start(peerId, nick);
+      if (!res.ok) { this.screenError(ws, res.error); return; }
+      this.syncHostScreenAttachment();
+      this.broadcast(screenStateMsg(s));
+      return;
+    }
+
+    if (obj.type === "screen_watch") {
+      const res = s.watch(peerId, nick, obj.sessionId);
+      if (!res.ok) { this.screenError(ws, res.error); return; }
+      if (!res.already) {
+        this.syncHostScreenAttachment();
+        this.sendToPeer(s.hostPeerId, {
+          type: "screen_viewer_joined",
+          sessionId: s.sessionId,
+          viewer: res.viewer,
+        });
+      }
+      this.broadcast(screenStateMsg(s));
+      return;
+    }
+
+    if (obj.type === "screen_leave") {
+      const res = s.leave(peerId, obj.sessionId);
+      if (!res.ok) { this.screenError(ws, res.error); return; }
+      this.syncHostScreenAttachment();
+      this.sendToPeer(s.hostPeerId, {
+        type: "screen_viewer_left",
+        sessionId: res.state.sessionId,
+        viewer: res.viewer,
+      });
+      this.broadcast(screenStateMsg(s));
+      return;
+    }
+
+    if (obj.type === "screen_stop") {
+      const res = s.stop(peerId, obj.sessionId);
+      if (!res.ok) { this.screenError(ws, res.error); return; }
+      this.endScreenWithReason(res.ended, "host_stop");
+      return;
+    }
+
+    if (obj.type === "screen_status") {
+      if (typeof obj.paused !== "boolean") {
+        this.screenError(ws, "暂停状态非法");
+        return;
+      }
+      const reason = typeof obj.reason === "string" ? obj.reason : "";
+      const res = s.setPaused(peerId, obj.sessionId, obj.paused, reason);
+      if (!res.ok) { this.screenError(ws, res.error); return; }
+      this.syncHostScreenAttachment();
+      this.broadcast(screenStateMsg(s));
+      return;
+    }
+
+    // screen_offer / screen_answer / screen_ice：只点对点转发，绝不广播。
+    const res = s.route(peerId, obj.type, obj.to, obj.sessionId, obj);
+    if (!res.ok) { this.screenError(ws, res.error); return; }
+    if (!this.sendToPeer(res.targetPeerId, res.message)) {
+      this.screenError(ws, "对方连接不可用");
     }
   }
 
@@ -1170,6 +1426,20 @@ function renderPage(imagesEnabled) {
   #composer { display: flex; gap: 8px; padding: 12px 16px; background: #fff; border-top: 1px solid #eee; align-items: flex-end; }
   #composer textarea { flex: 1; resize: none; height: 40px; max-height: 120px; line-height: 20px; font-family: inherit; }
   #status { font-size: 12px; color: #c00; padding: 0 16px; }
+  #screenbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 16px; background: #eef4ff; border-bottom: 1px solid #dbe5f5; font-size: 13px; }
+  #screenstatus { font-weight: 600; color: #234; }
+  #screenhint { color: #a35a00; font-size: 12px; }
+  #screenhint.err { color: #c00; }
+  #screenbtns { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+  #screenbar button { padding: 5px 9px; font-size: 12px; }
+  #screenview { display: none; background: #111; color: #fff; padding: 8px 12px; border-bottom: 1px solid #333; }
+  #screenviewhead { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 6px; }
+  #screenviewhead button { padding: 4px 8px; font-size: 12px; background: #444; }
+  #screenviewhead button:hover { background: #555; }
+  #screenviewstatus { color: #ddd; }
+  #screenviewstatus.err { color: #ff9b8f; }
+  #screenviewstage { display: flex; justify-content: center; align-items: center; background: #000; border-radius: 6px; min-height: 80px; max-height: 45vh; overflow: hidden; }
+  #screenframe { display: none; max-width: 100%; max-height: 45vh; }
 </style>
 </head>
 <body>
@@ -1188,6 +1458,27 @@ function renderPage(imagesEnabled) {
       <button id="pokerquit" style="display:none">散桌</button>
       <button id="leave">离开</button>
     </header>
+    <div id="screenbar">
+      <span id="screenstatus">屏幕共享：未开始</span>
+      <span id="screenhint"></span>
+      <span id="screenbtns">
+        <button id="screenstart" type="button">共享屏幕</button>
+        <button id="screenwatch" type="button" style="display:none">观看</button>
+        <button id="screenstop" type="button" style="display:none">停止共享</button>
+        <button id="screenpause" type="button" style="display:none">暂停</button>
+        <button id="screenresume" type="button" style="display:none">恢复</button>
+        <button id="screenunwatch" type="button" style="display:none">停止观看</button>
+      </span>
+    </div>
+    <div id="screenview">
+      <div id="screenviewhead">
+        <span id="screenviewstatus">正在连接共享端…</span>
+        <button id="screenviewstop" type="button">停止观看</button>
+      </div>
+      <div id="screenviewstage">
+        <img id="screenframe" alt="屏幕共享画面">
+      </div>
+    </div>
     <div id="status"></div>
     <div id="messages"></div>
     <div id="ddzbar">
@@ -1224,9 +1515,31 @@ try {
 } catch (err) {
   console.error("markdown.js 加载失败，消息退化为纯文本显示", err);
 }
+let screenLib = null;
+// 屏幕共享模块只承载纯逻辑（分片/重组/采样）。动态 import 失败时仅禁用共享，聊天不受影响。
+try {
+  screenLib = await import("/screen.js");
+} catch (err) {
+  console.error("screen.js 加载失败，屏幕共享不可用", err);
+}
 (function () {
   var room, nick, ws, reconnectDelay = 500, manualClose = false, reconnectTimer = null, pendingDivider = false, lastHintAt = 0;
   var $ = function (id) { return document.getElementById(id); };
+  var screenPeerId = null;
+  var screenShare = {
+    state: null, role: null, pendingWatch: null, shareStarting: false,
+    error: "", localHint: "",
+    stream: null, track: null, video: null,
+    captureCanvas: null, captureCtx: null, probeCanvas: null, probeCtx: null,
+    timer: null, capturing: false, frameId: 0,
+    lastHash: null, unchanged: 0, black: 0,
+    paused: false, pauseKind: null, pauseReason: null,
+    peers: {},
+    viewer: null
+  };
+  function inactiveScreenState() {
+    return { type: "screen_state", active: false, sessionId: null, host: null, viewers: [], viewerCount: 0, paused: false, pauseReason: null, startedAt: null };
+  }
 
   // 与 src/messages.js 的 firstUnreadIndex 保持一致（浏览器内联脚本无法 import，故镜像一份）
   function firstUnreadIndex(items, lastReadTs) {
@@ -1274,6 +1587,7 @@ try {
   // 断开当前连接并清理，确保同一时刻只有一个活动连接
   function teardown() {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    cleanupScreenLocal();
     if (ws) {
       ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
       try { ws.close(); } catch (_) {}
@@ -1362,9 +1676,19 @@ try {
       else if (m.type === "poker_state") { if (m.resumed) addSystem("【牌局恢复】德州扑克，阶段 " + m.phase); renderPoker(m); }
       else if (m.type === "poker_hole") { poker.hole = m.cards || []; renderPoker(poker.last); }
       else if (m.type === "poker_error") addSystem("♠ " + m.text);
+      else if (m.type === "screen_hello") { screenPeerId = m.peerId || null; renderScreenUi(); }
+      else if (m.type === "screen_state") onScreenState(m);
+      else if (m.type === "screen_ended") onScreenEnded(m);
+      else if (m.type === "screen_viewer_joined") onScreenViewerJoined(m);
+      else if (m.type === "screen_viewer_left") onScreenViewerLeft(m);
+      else if (m.type === "screen_offer") onScreenOffer(m);
+      else if (m.type === "screen_answer") onScreenAnswer(m);
+      else if (m.type === "screen_ice") onScreenIce(m);
+      else if (m.type === "screen_error") onScreenError(m);
     };
     ws.onclose = function () {
       ws = null;
+      cleanupScreenLocal();
       if (manualClose) return;
       $("status").textContent = "连接断开，重连中…";
       if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -1373,6 +1697,828 @@ try {
     };
     ws.onerror = function () { try { ws.close(); } catch (_) {} };
   }
+
+  // ===== 屏幕共享（浏览器端） =====
+  function screenErrText(err) {
+    if (!err) return "未知错误";
+    return err.message ? String(err.message) : String(err);
+  }
+  function currentScreenSessionId() {
+    return screenShare.state && screenShare.state.active ? screenShare.state.sessionId : null;
+  }
+  function sendScreen(type, extra) {
+    if (!ws || ws.readyState !== 1) return false;
+    var o = { type: type };
+    if (extra) for (var k in extra) o[k] = extra[k];
+    try { ws.send(JSON.stringify(o)); return true; } catch (_) { return false; }
+  }
+  function stopMediaStream(stream) {
+    if (!stream) return;
+    try { stream.getTracks().forEach(function (t) { try { t.stop(); } catch (_) {} }); } catch (_) {}
+  }
+  function renderScreenUi() {
+    var st = screenShare.state;
+    var active = !!(st && st.active);
+    var host = active && st.host ? st.host : null;
+    var iAmHost = !!(active && screenShare.role === "host" && host && host.peerId === screenPeerId);
+    var iAmViewer = !!(active && screenShare.role === "viewer");
+    var status = "屏幕共享：当前无人共享";
+    if (active && host) {
+      status = host.nick + " 正在共享屏幕 · " + (st.viewerCount || 0) + " 人观看";
+      if (st.paused) status += " · 已暂停";
+      if (iAmHost) {
+        status = "你正在共享屏幕（" + host.nick + "） · " + (st.viewerCount || 0) + " 人观看" + (st.paused ? " · 已暂停" : "");
+      }
+    } else if (screenShare.shareStarting) {
+      status = "正在请求屏幕…";
+    }
+    $("screenstatus").textContent = status;
+    var hint = "";
+    var hintErr = false;
+    if (screenShare.error) { hint = screenShare.error; hintErr = true; }
+    else if (screenShare.localHint) { hint = screenShare.localHint; }
+    else if (active && st.paused && iAmHost) {
+      var pr = st.pauseReason || "";
+      hint = (!pr || pr === "已暂停发送") ? "已暂停发送" : pr + "，已暂停发送";
+    }
+    $("screenhint").textContent = hint;
+    $("screenhint").className = hintErr ? "err" : "";
+    $("screenstart").style.display = (!active && !screenShare.role && !screenShare.shareStarting) ? "" : "none";
+    $("screenstart").disabled = !!screenShare.shareStarting;
+    $("screenwatch").style.display = (active && !iAmHost && !iAmViewer && !screenShare.pendingWatch) ? "" : "none";
+    $("screenstop").style.display = iAmHost ? "" : "none";
+    $("screenpause").style.display = (iAmHost && !st.paused) ? "" : "none";
+    $("screenresume").style.display = (iAmHost && st.paused) ? "" : "none";
+    $("screenunwatch").style.display = iAmViewer ? "" : "none";
+    if (iAmViewer) {
+      $("screenview").style.display = "block";
+      var vs = "正在连接共享端…";
+      var vErr = false;
+      var v = screenShare.viewer;
+      if (v && v.error) { vs = v.error; vErr = true; }
+      else if (active && st.paused) {
+        var vr = st.pauseReason && st.pauseReason !== "已暂停发送" ? st.pauseReason : "";
+        vs = vr ? "共享已暂停：" + vr + "（保留最后一帧）" : "共享已暂停（保留最后一帧）";
+      }
+      else if (v && v.hasFrame) { vs = "已连接"; }
+      else if (v && v.pc && v.pc.connectionState === "connected") { vs = "已连接，等待画面…"; }
+      else if (screenShare.pendingWatch) { vs = "正在加入共享…"; }
+      $("screenviewstatus").textContent = vs;
+      $("screenviewstatus").className = vErr ? "err" : "";
+    } else {
+      $("screenview").style.display = "none";
+    }
+  }
+  function resetHostFrameState() {
+    screenShare.frameId = 0;
+    screenShare.lastHash = null;
+    screenShare.unchanged = 0;
+    screenShare.black = 0;
+    screenShare.capturing = false;
+  }
+  function closeHostPeer(peerId) {
+    var p = screenShare.peers[peerId];
+    if (!p) return;
+    delete screenShare.peers[peerId];
+    if (p.dc) {
+      p.dc.onopen = p.dc.onclose = p.dc.onerror = p.dc.onmessage = null;
+      try { p.dc.close(); } catch (_) {}
+    }
+    if (p.pc) {
+      p.pc.onicecandidate = p.pc.onconnectionstatechange = p.pc.ondatachannel = null;
+      try { p.pc.close(); } catch (_) {}
+    }
+    p.pendingCandidates = [];
+  }
+  function closeAllHostPeers() {
+    Object.keys(screenShare.peers).forEach(function (pid) { closeHostPeer(pid); });
+    screenShare.peers = {};
+  }
+  function cleanupHost() {
+    if (screenShare.timer) { clearInterval(screenShare.timer); screenShare.timer = null; }
+    closeAllHostPeers();
+    if (screenShare.track) {
+      screenShare.track.onended = screenShare.track.onmute = screenShare.track.onunmute = null;
+      try { screenShare.track.stop(); } catch (_) {}
+      screenShare.track = null;
+    }
+    if (screenShare.stream) {
+      stopMediaStream(screenShare.stream);
+      screenShare.stream = null;
+    }
+    if (screenShare.video) {
+      try { screenShare.video.pause(); screenShare.video.srcObject = null; } catch (_) {}
+      screenShare.video = null;
+    }
+    screenShare.captureCanvas = null;
+    screenShare.captureCtx = null;
+    screenShare.probeCanvas = null;
+    screenShare.probeCtx = null;
+    screenShare.capturing = false;
+    screenShare.lastHash = null;
+    screenShare.unchanged = 0;
+    screenShare.black = 0;
+    screenShare.paused = false;
+    screenShare.pauseKind = null;
+    screenShare.pauseReason = null;
+    screenShare.shareStarting = false;
+  }
+  function cleanupViewer() {
+    var v = screenShare.viewer;
+    if (!v) return;
+    screenShare.viewer = null;
+    v.frameSeq += 1;
+    if (v.timeoutTimer) { clearTimeout(v.timeoutTimer); v.timeoutTimer = null; }
+    if (v.reassembler) v.reassembler.reset();
+    if (v.dc) {
+      v.dc.onmessage = v.dc.onopen = v.dc.onclose = v.dc.onerror = null;
+      try { v.dc.close(); } catch (_) {}
+    }
+    if (v.pc) {
+      v.pc.ondatachannel = v.pc.onicecandidate = v.pc.onconnectionstatechange = null;
+      try { v.pc.close(); } catch (_) {}
+    }
+    if (v.lastUrl) { try { URL.revokeObjectURL(v.lastUrl); } catch (_) {} v.lastUrl = null; }
+    var img = $("screenframe");
+    if (img) {
+      img.onload = null;
+      img.onerror = null;
+      img.removeAttribute("src");
+      img.style.display = "none";
+    }
+  }
+  function cleanupScreenLocal() {
+    cleanupHost();
+    cleanupViewer();
+    screenShare.role = null;
+    screenShare.pendingWatch = null;
+    screenShare.shareStarting = false;
+    screenShare.state = inactiveScreenState();
+    screenShare.error = "";
+    screenShare.localHint = "";
+    screenShare.paused = false;
+    screenShare.pauseKind = null;
+    screenShare.pauseReason = null;
+    screenShare.pageClosing = false;
+    screenPeerId = null;
+    renderScreenUi();
+  }
+  function stopScreenOnPageClose() {
+    if (screenShare.pageClosing) return;
+    screenShare.pageClosing = true;
+    var sid = currentScreenSessionId();
+    if (sid && screenShare.role === "host") sendScreen("screen_stop", { sessionId: sid });
+    else if (sid && screenShare.role === "viewer") sendScreen("screen_leave", { sessionId: sid });
+    cleanupHost();
+    cleanupViewer();
+    screenShare.role = null;
+    screenShare.pendingWatch = null;
+  }
+  function waitVideoReady(video) {
+    return new Promise(function (resolve) {
+      if (video.readyState >= 2) { resolve(); return; }
+      var done = false;
+      function fin() { if (done) return; done = true; resolve(); }
+      video.addEventListener("loadeddata", fin, { once: true });
+      video.addEventListener("canplay", fin, { once: true });
+      setTimeout(fin, 2000);
+    });
+  }
+  function startHostCaptureTimer() {
+    clearInterval(screenShare.timer);
+    var fps = screenLib ? screenLib.SCREEN_CONFIG.fps : 1;
+    var interval = Math.max(200, Math.round(1000 / fps));
+    screenShare.timer = setInterval(captureTick, interval);
+  }
+  function startScreenSharing() {
+    if (screenShare.shareStarting || screenShare.role) return;
+    if (!screenLib || !navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== "function" || typeof window.RTCPeerConnection !== "function") {
+      screenShare.error = "当前页面不支持屏幕共享：请使用支持 WebRTC 的现代浏览器，并通过 HTTPS 或 localhost 访问";
+      renderScreenUi();
+      return;
+    }
+    if (!ws || ws.readyState !== 1 || !screenPeerId) {
+      screenShare.error = "尚未连接到房间，无法开始共享";
+      renderScreenUi();
+      return;
+    }
+    var st = screenShare.state;
+    if (st && st.active) {
+      screenShare.error = "已有成员正在共享屏幕";
+      renderScreenUi();
+      return;
+    }
+    cleanupHost();
+    cleanupViewer();
+    screenShare.error = "";
+    screenShare.localHint = "";
+    screenShare.role = null;
+    screenShare.shareStarting = true;
+    renderScreenUi();
+    navigator.mediaDevices.getDisplayMedia({ video: true }).then(function (stream) {
+      if (!screenShare.shareStarting) { stopMediaStream(stream); return; }
+      var track = stream.getVideoTracks()[0];
+      if (!track) { stopMediaStream(stream); throw new Error("没有获取到屏幕视频轨道"); }
+      screenShare.stream = stream;
+      screenShare.track = track;
+      var video = document.createElement("video");
+      video.muted = true;
+      video.playsInline = true;
+      video.autoplay = true;
+      video.srcObject = stream;
+      screenShare.video = video;
+      var cfg = screenLib.SCREEN_CONFIG;
+      screenShare.captureCanvas = document.createElement("canvas");
+      screenShare.captureCtx = screenShare.captureCanvas.getContext("2d");
+      screenShare.probeCanvas = document.createElement("canvas");
+      screenShare.probeCanvas.width = cfg.probeWidth;
+      screenShare.probeCanvas.height = cfg.probeHeight;
+      screenShare.probeCtx = screenShare.probeCanvas.getContext("2d");
+      track.onended = function () {
+        if (screenShare.role === "host" || screenShare.shareStarting) stopScreenSharing(true);
+      };
+      track.onmute = function () {
+        if (screenShare.role === "host") setHostPaused(true, "源窗口可能已最小化", "source");
+      };
+      track.onunmute = function () {
+        if (screenShare.role === "host" && screenShare.paused && screenShare.pauseKind === "source") {
+          setHostPaused(false, null, null);
+        }
+      };
+      var playPromise = null;
+      try { playPromise = video.play(); } catch (_) {}
+      return Promise.resolve(playPromise).catch(function () {}).then(function () { return waitVideoReady(video); });
+    }).then(function () {
+      if (!screenShare.shareStarting) return;
+      resetHostFrameState();
+      startHostCaptureTimer();
+      if (!sendScreen("screen_start", {})) {
+        screenShare.shareStarting = false;
+        screenShare.error = "连接已断开，无法开始共享";
+        cleanupHost();
+        renderScreenUi();
+      }
+    }).catch(function (err) {
+      if (!screenShare.shareStarting) return;
+      var msg = err && err.name === "NotAllowedError" ? "已取消屏幕共享或未授予抓屏权限" : screenErrText(err);
+      screenShare.shareStarting = false;
+      screenShare.error = msg || "无法开始屏幕共享";
+      cleanupHost();
+      renderScreenUi();
+    });
+  }
+  function setHostPaused(paused, reason, kind) {
+    if (screenShare.role !== "host") return;
+    paused = !!paused;
+    var nextKind = paused ? (kind || "manual") : null;
+    if (paused === screenShare.paused && screenShare.pauseKind === nextKind) return;
+    // 用户手动暂停时，源窗口的 mute 事件不要覆盖成自动暂停（否则 unmute 会意外恢复发送）
+    if (paused && screenShare.paused && screenShare.pauseKind === "manual" && nextKind === "source") return;
+    screenShare.paused = paused;
+    screenShare.pauseKind = nextKind;
+    screenShare.pauseReason = paused ? (reason || (nextKind === "source" ? "源窗口可能已最小化" : "已暂停发送")) : null;
+    if (screenShare.state && screenShare.state.active) {
+      screenShare.state.paused = paused;
+      screenShare.state.pauseReason = screenShare.pauseReason;
+    }
+    if (!paused) {
+      screenShare.lastHash = null;
+      screenShare.unchanged = 0;
+      screenShare.black = 0;
+      for (var pid in screenShare.peers) screenShare.peers[pid].needsFrame = true;
+    }
+    sendScreen("screen_status", { sessionId: currentScreenSessionId(), paused: paused, reason: screenShare.pauseReason || "" });
+    renderScreenUi();
+    if (!paused) captureTick();
+  }
+  function captureTick() {
+    if (screenShare.role !== "host" || screenShare.paused || screenShare.capturing || !screenLib) return;
+    var video = screenShare.video;
+    var track = screenShare.track;
+    if (!video || !track || !screenShare.probeCtx || !screenShare.captureCanvas || !screenShare.captureCtx) return;
+    if (track.readyState !== "live") { stopScreenSharing(true); return; }
+    if (track.muted) { setHostPaused(true, "源窗口可能已最小化", "source"); return; }
+    if (video.readyState < 2) return;
+    var anyOpen = false;
+    var needsFrame = false;
+    for (var pid in screenShare.peers) {
+      var peer = screenShare.peers[pid];
+      if (peer.dc && peer.dc.readyState === "open") {
+        anyOpen = true;
+        if (peer.needsFrame) needsFrame = true;
+      }
+    }
+    if (!anyOpen) {
+      screenShare.unchanged = 0;
+      screenShare.black = 0;
+      return;
+    }
+    var cfg = screenLib.SCREEN_CONFIG;
+    try {
+      screenShare.probeCtx.drawImage(video, 0, 0, cfg.probeWidth, cfg.probeHeight);
+    } catch (_) { return; }
+    var info;
+    try {
+      info = screenLib.probeFrame(screenShare.probeCtx.getImageData(0, 0, cfg.probeWidth, cfg.probeHeight).data);
+    } catch (_) { return; }
+    if (info.black) screenShare.black += 1; else screenShare.black = 0;
+    if (screenShare.lastHash === info.hash) screenShare.unchanged += 1;
+    else { screenShare.unchanged = 0; screenShare.lastHash = info.hash; }
+    if (screenShare.black >= cfg.blackPauseFrames || screenShare.unchanged >= cfg.stallPauseFrames) {
+      setHostPaused(true, "源窗口可能已最小化", "source");
+      return;
+    }
+    if (screenShare.unchanged > 0 && !needsFrame) return;
+    var vw = video.videoWidth || cfg.maxWidth;
+    var vh = video.videoHeight || cfg.maxHeight;
+    var scale = Math.min(1, cfg.maxWidth / vw, cfg.maxHeight / vh);
+    var cw = Math.max(1, Math.round(vw * scale));
+    var ch = Math.max(1, Math.round(vh * scale));
+    if (screenShare.captureCanvas.width !== cw) screenShare.captureCanvas.width = cw;
+    if (screenShare.captureCanvas.height !== ch) screenShare.captureCanvas.height = ch;
+    try {
+      screenShare.captureCtx.drawImage(video, 0, 0, cw, ch);
+    } catch (_) { return; }
+    screenShare.capturing = true;
+    var frameId = screenShare.frameId;
+    screenShare.frameId = (screenShare.frameId + 1) >>> 0;
+    screenShare.captureCanvas.toBlob(function (blob) {
+      if (!blob) { screenShare.capturing = false; return; }
+      blob.arrayBuffer().then(function (buf) {
+        screenShare.capturing = false;
+        if (screenShare.role !== "host" || screenShare.paused) return;
+        var chunks;
+        try { chunks = screenLib.chunkFrame(new Uint8Array(buf), frameId, cfg.chunkSize); } catch (_) { return; }
+        for (var pid2 in screenShare.peers) {
+          var p = screenShare.peers[pid2];
+          var dc = p.dc;
+          if (!dc || dc.readyState !== "open") continue;
+          if (dc.bufferedAmount > cfg.maxBufferedAmount) {
+            p.needsFrame = true;
+            p.skipped += 1;
+            continue;
+          }
+          try {
+            for (var i = 0; i < chunks.length; i++) dc.send(chunks[i]);
+            p.needsFrame = false;
+          } catch (_) {
+            closeHostPeer(pid2);
+          }
+        }
+      }).catch(function () { screenShare.capturing = false; });
+    }, "image/jpeg", cfg.jpegQuality);
+  }
+  function flushHostCandidates(peer) {
+    var list = peer.pendingCandidates || [];
+    peer.pendingCandidates = [];
+    for (var i = 0; i < list.length; i++) {
+      peer.pc.addIceCandidate(list[i]).catch(function () {});
+    }
+  }
+  function createHostPeer(viewerPeerId) {
+    if (screenShare.role !== "host" || !screenLib || typeof window.RTCPeerConnection !== "function") return;
+    if (screenShare.peers[viewerPeerId]) closeHostPeer(viewerPeerId);
+    var pc;
+    try {
+      pc = new window.RTCPeerConnection({ iceServers: screenLib.SCREEN_CONFIG.iceServers });
+    } catch (err) {
+      screenShare.localHint = "创建 WebRTC 连接失败：" + screenErrText(err);
+      renderScreenUi();
+      return;
+    }
+    var dc = pc.createDataChannel("screen", { ordered: true });
+    dc.binaryType = "arraybuffer";
+    var peer = { pc: pc, dc: dc, pendingCandidates: [], needsFrame: true, skipped: 0 };
+    screenShare.peers[viewerPeerId] = peer;
+    dc.onopen = function () {
+      if (screenShare.peers[viewerPeerId] !== peer) return;
+      peer.needsFrame = true;
+      screenShare.lastHash = null;
+      screenShare.unchanged = 0;
+      screenShare.black = 0;
+      if (!screenShare.paused) captureTick();
+    };
+    dc.onclose = function () {
+      if (screenShare.peers[viewerPeerId] !== peer) return;
+      closeHostPeer(viewerPeerId);
+      screenShare.localHint = "与观看者的数据通道已断开";
+      renderScreenUi();
+    };
+    dc.onerror = function () {
+      if (screenShare.peers[viewerPeerId] !== peer) return;
+      closeHostPeer(viewerPeerId);
+      screenShare.localHint = "与观看者的数据通道出错";
+      renderScreenUi();
+    };
+    pc.onicecandidate = function (e) {
+      if (screenShare.peers[viewerPeerId] !== peer || !e.candidate) return;
+      var cand = e.candidate.toJSON ? e.candidate.toJSON() : {
+        candidate: e.candidate.candidate,
+        sdpMid: e.candidate.sdpMid,
+        sdpMLineIndex: e.candidate.sdpMLineIndex
+      };
+      sendScreen("screen_ice", { to: viewerPeerId, sessionId: currentScreenSessionId(), candidate: cand });
+    };
+    pc.onconnectionstatechange = function () {
+      if (screenShare.peers[viewerPeerId] !== peer) return;
+      if (pc.connectionState === "failed") {
+        closeHostPeer(viewerPeerId);
+        screenShare.localHint = "与一位观看者的 P2P 连接失败（当前未配置 TURN 中继）";
+        renderScreenUi();
+      } else if (pc.connectionState === "disconnected") {
+        screenShare.localHint = "与一位观看者的连接暂时中断，正在重试…";
+        renderScreenUi();
+      } else if (pc.connectionState === "connected" && screenShare.localHint) {
+        screenShare.localHint = "";
+        renderScreenUi();
+      }
+    };
+    var localOffer = null;
+    pc.createOffer().then(function (offer) {
+      localOffer = offer;
+      return pc.setLocalDescription(offer);
+    }).then(function () {
+      if (screenShare.peers[viewerPeerId] !== peer) return;
+      var ld = pc.localDescription || localOffer;
+      if (!ld || !ld.sdp) throw new Error("offer 为空");
+      sendScreen("screen_offer", {
+        to: viewerPeerId,
+        sessionId: currentScreenSessionId(),
+        sdp: { type: ld.type || "offer", sdp: ld.sdp }
+      });
+    }).catch(function (err) {
+      if (screenShare.peers[viewerPeerId] !== peer) return;
+      closeHostPeer(viewerPeerId);
+      screenShare.localHint = "创建 WebRTC offer 失败：" + screenErrText(err);
+      renderScreenUi();
+    });
+  }
+  function onScreenViewerJoined(m) {
+    if (screenShare.role !== "host" || !m || !m.viewer || !m.viewer.peerId) return;
+    if (m.sessionId && currentScreenSessionId() && m.sessionId !== currentScreenSessionId()) return;
+    if (!screenShare.peers[m.viewer.peerId]) createHostPeer(m.viewer.peerId);
+  }
+  function onScreenViewerLeft(m) {
+    if (screenShare.role !== "host" || !m || !m.viewer || !m.viewer.peerId) return;
+    closeHostPeer(m.viewer.peerId);
+  }
+  function onScreenAnswer(m) {
+    if (screenShare.role !== "host" || !m || !m.from) return;
+    if (m.sessionId !== currentScreenSessionId()) return;
+    var peer = screenShare.peers[m.from];
+    if (!peer || !m.sdp || m.sdp.type !== "answer" || typeof m.sdp.sdp !== "string") return;
+    peer.pc.setRemoteDescription({ type: "answer", sdp: m.sdp.sdp }).then(function () {
+      if (screenShare.peers[m.from] === peer) flushHostCandidates(peer);
+    }).catch(function (err) {
+      if (screenShare.peers[m.from] !== peer) return;
+      closeHostPeer(m.from);
+      screenShare.localHint = "设置 WebRTC answer 失败：" + screenErrText(err);
+      renderScreenUi();
+    });
+  }
+  function bindViewerDataChannel(v, dc) {
+    v.dc = dc;
+    dc.binaryType = "arraybuffer";
+    dc.onopen = function () {
+      if (screenShare.viewer === v) renderScreenUi();
+    };
+    dc.onclose = function () {
+      if (screenShare.viewer !== v) return;
+      v.error = "与共享端的数据通道已断开";
+      renderScreenUi();
+    };
+    dc.onerror = function () {
+      if (screenShare.viewer !== v) return;
+      v.error = "与共享端的数据通道出错";
+      renderScreenUi();
+    };
+    dc.onmessage = function (e) {
+      if (screenShare.viewer !== v) return;
+      if (!(e.data instanceof ArrayBuffer)) return;
+      var frame = v.reassembler.push(e.data);
+      if (frame) onViewerFrame(v, frame);
+    };
+  }
+  function startViewerPeer(sessionId, hostPeerId) {
+    cleanupViewer();
+    if (!screenLib || typeof window.RTCPeerConnection !== "function") {
+      screenShare.error = "当前浏览器不支持 WebRTC，无法观看共享";
+      return null;
+    }
+    var pc;
+    try {
+      pc = new window.RTCPeerConnection({ iceServers: screenLib.SCREEN_CONFIG.iceServers });
+    } catch (err) {
+      screenShare.error = "创建 WebRTC 连接失败：" + screenErrText(err);
+      return null;
+    }
+    var v = {
+      pc: pc,
+      dc: null,
+      sessionId: sessionId,
+      hostPeerId: hostPeerId,
+      pendingCandidates: [],
+      reassembler: new screenLib.FrameReassembler(),
+      hasFrame: false,
+      frameSeq: 0,
+      lastUrl: null,
+      error: "",
+      timeoutTimer: null
+    };
+    screenShare.viewer = v;
+    pc.onicecandidate = function (e) {
+      if (screenShare.viewer !== v || !e.candidate) return;
+      var cand = e.candidate.toJSON ? e.candidate.toJSON() : {
+        candidate: e.candidate.candidate,
+        sdpMid: e.candidate.sdpMid,
+        sdpMLineIndex: e.candidate.sdpMLineIndex
+      };
+      sendScreen("screen_ice", { to: v.hostPeerId, sessionId: v.sessionId, candidate: cand });
+    };
+    pc.ondatachannel = function (e) {
+      if (screenShare.viewer === v) bindViewerDataChannel(v, e.channel);
+    };
+    pc.onconnectionstatechange = function () {
+      if (screenShare.viewer !== v) return;
+      if (pc.connectionState === "failed") {
+        v.error = "P2P 连接失败：无法建立直连（当前未配置 TURN 中继）";
+        renderScreenUi();
+      } else if (pc.connectionState === "disconnected") {
+        v.error = "P2P 连接中断，正在尝试恢复…";
+        renderScreenUi();
+      } else if (pc.connectionState === "connected") {
+        if (v.hasFrame || /中断/.test(v.error || "")) v.error = "";
+        renderScreenUi();
+      }
+    };
+    v.timeoutTimer = setTimeout(function () {
+      if (screenShare.viewer !== v) return;
+      var st = screenShare.state;
+      if (v.hasFrame || (st && st.active && st.paused)) return;
+      v.error = "P2P 连接超时：未收到共享端画面（可能受 NAT/防火墙限制，当前未配置 TURN 中继）";
+      renderScreenUi();
+    }, screenLib.SCREEN_CONFIG.connectTimeoutMs);
+    return v;
+  }
+  function onScreenOffer(m) {
+    if (screenShare.role !== "viewer" || !m || !m.sdp || m.sdp.type !== "offer" || typeof m.sdp.sdp !== "string") return;
+    var v = screenShare.viewer;
+    if (!v) {
+      v = startViewerPeer(m.sessionId, m.from);
+      if (!v) { renderScreenUi(); return; }
+    }
+    if (m.sessionId !== v.sessionId) return;
+    if (!v.hostPeerId) v.hostPeerId = m.from;
+    if (m.from && v.hostPeerId !== m.from) return;
+    v.pc.setRemoteDescription({ type: "offer", sdp: m.sdp.sdp }).then(function () {
+      var list = v.pendingCandidates || [];
+      v.pendingCandidates = [];
+      for (var i = 0; i < list.length; i++) v.pc.addIceCandidate(list[i]).catch(function () {});
+      return v.pc.createAnswer();
+    }).then(function (answer) {
+      return v.pc.setLocalDescription(answer);
+    }).then(function () {
+      if (screenShare.viewer !== v) return;
+      var ld = v.pc.localDescription;
+      if (!ld || !ld.sdp) throw new Error("answer 为空");
+      sendScreen("screen_answer", {
+        to: v.hostPeerId,
+        sessionId: v.sessionId,
+        sdp: { type: ld.type || "answer", sdp: ld.sdp }
+      });
+    }).catch(function (err) {
+      if (screenShare.viewer !== v) return;
+      v.error = "建立 P2P 连接失败：" + screenErrText(err);
+      renderScreenUi();
+    });
+  }
+  function onScreenIce(m) {
+    if (!m || !m.from || !m.candidate) return;
+    var cand = m.candidate;
+    if (screenShare.role === "host") {
+      if (m.sessionId !== currentScreenSessionId()) return;
+      var peer = screenShare.peers[m.from];
+      if (!peer) return;
+      var init = typeof cand === "string" ? { candidate: cand } : cand;
+      if (peer.pc.remoteDescription) peer.pc.addIceCandidate(init).catch(function () {});
+      else peer.pendingCandidates.push(init);
+    } else if (screenShare.role === "viewer" && screenShare.viewer) {
+      var v = screenShare.viewer;
+      if (m.sessionId !== v.sessionId) return;
+      if (v.hostPeerId && m.from !== v.hostPeerId) return;
+      var init2 = typeof cand === "string" ? { candidate: cand } : cand;
+      if (v.pc.remoteDescription) v.pc.addIceCandidate(init2).catch(function () {});
+      else v.pendingCandidates.push(init2);
+    }
+  }
+  function onViewerFrame(v, frame) {
+    if (screenShare.viewer !== v) return;
+    if (v.timeoutTimer) { clearTimeout(v.timeoutTimer); v.timeoutTimer = null; }
+    v.hasFrame = true;
+    v.error = "";
+    var seq = ++v.frameSeq;
+    var blob = new Blob([frame], { type: "image/jpeg" });
+    var url = URL.createObjectURL(blob);
+    var img = new Image();
+    img.onload = function () {
+      if (screenShare.viewer !== v || seq !== v.frameSeq) {
+        try { URL.revokeObjectURL(url); } catch (_) {}
+        return;
+      }
+      var old = v.lastUrl;
+      v.lastUrl = url;
+      var el = $("screenframe");
+      el.src = url;
+      el.style.display = "block";
+      if (old) { try { URL.revokeObjectURL(old); } catch (_) {} }
+      renderScreenUi();
+    };
+    img.onerror = function () {
+      try { URL.revokeObjectURL(url); } catch (_) {}
+      if (screenShare.viewer === v && seq === v.frameSeq) {
+        v.error = "画面解码失败";
+        renderScreenUi();
+      }
+    };
+    img.src = url;
+  }
+  function watchScreen() {
+    var st = screenShare.state;
+    if (!st || !st.active || !st.sessionId) {
+      screenShare.error = "当前没有屏幕共享";
+      renderScreenUi();
+      return;
+    }
+    if (screenShare.role || screenShare.pendingWatch || screenShare.shareStarting) return;
+    if (!screenLib || typeof window.RTCPeerConnection !== "function") {
+      screenShare.error = "当前浏览器不支持 WebRTC，无法观看共享";
+      renderScreenUi();
+      return;
+    }
+    if (!ws || ws.readyState !== 1 || !screenPeerId) {
+      screenShare.error = "尚未连接到房间，无法观看共享";
+      renderScreenUi();
+      return;
+    }
+    screenShare.error = "";
+    screenShare.localHint = "";
+    screenShare.pendingWatch = st.sessionId;
+    screenShare.role = "viewer";
+    var v = startViewerPeer(st.sessionId, st.host.peerId);
+    if (!v) {
+      screenShare.role = null;
+      screenShare.pendingWatch = null;
+      renderScreenUi();
+      return;
+    }
+    sendScreen("screen_watch", { sessionId: st.sessionId });
+    renderScreenUi();
+  }
+  function stopWatching() {
+    var st = screenShare.state;
+    if (screenShare.role === "viewer" && st && st.active && st.sessionId) {
+      sendScreen("screen_leave", { sessionId: st.sessionId });
+    }
+    cleanupViewer();
+    screenShare.role = null;
+    screenShare.pendingWatch = null;
+    screenShare.error = "";
+    renderScreenUi();
+  }
+  function stopScreenSharing(sendStop) {
+    var st = screenShare.state;
+    if (sendStop && screenShare.role === "host" && st && st.active && st.sessionId) {
+      sendScreen("screen_stop", { sessionId: st.sessionId });
+    }
+    cleanupHost();
+    if (screenShare.role === "host") screenShare.role = null;
+    screenShare.shareStarting = false;
+    screenShare.paused = false;
+    screenShare.pauseKind = null;
+    screenShare.pauseReason = null;
+    if (sendStop && st && st.active) {
+      screenShare.state = inactiveScreenState();
+      screenShare.error = "";
+      screenShare.localHint = "已停止共享";
+    }
+    renderScreenUi();
+  }
+  function onScreenState(m) {
+    var prev = screenShare.state;
+    screenShare.state = m;
+    if (!m.active) {
+      if (screenShare.role === "host" || screenShare.stream) cleanupHost();
+      if (screenShare.role === "viewer" || screenShare.viewer) cleanupViewer();
+      screenShare.role = null;
+      screenShare.pendingWatch = null;
+      screenShare.shareStarting = false;
+      screenShare.error = "";
+      screenShare.paused = false;
+      screenShare.pauseKind = null;
+      screenShare.pauseReason = null;
+      renderScreenUi();
+      return;
+    }
+    if (screenShare.role === "viewer" && screenShare.viewer && screenShare.viewer.sessionId !== m.sessionId) {
+      cleanupViewer();
+      screenShare.role = null;
+      screenShare.pendingWatch = null;
+    }
+    if (screenShare.pendingWatch && screenShare.pendingWatch !== m.sessionId) {
+      screenShare.pendingWatch = null;
+      if (screenShare.role === "viewer") {
+        cleanupViewer();
+        screenShare.role = null;
+      }
+    }
+    if (screenShare.shareStarting && m.host && m.host.peerId === screenPeerId) {
+      screenShare.shareStarting = false;
+      screenShare.role = "host";
+      screenShare.paused = false;
+      screenShare.pauseKind = null;
+      screenShare.pauseReason = null;
+      screenShare.error = "";
+      screenShare.localHint = "";
+      resetHostFrameState();
+      captureTick();
+    }
+    if (screenShare.role === "host") {
+      if (!m.host || m.host.peerId !== screenPeerId) {
+        cleanupHost();
+        screenShare.role = null;
+      } else {
+        // 共享者对本地暂停/恢复状态拥有权威，避免与服务器广播的短暂竞态把按钮闪回。
+        m.paused = screenShare.paused;
+        m.pauseReason = screenShare.pauseReason;
+        var activeViewers = {};
+        var viewers = m.viewers || [];
+        for (var i = 0; i < viewers.length; i++) {
+          var vw = viewers[i];
+          activeViewers[vw.peerId] = true;
+          if (!screenShare.peers[vw.peerId]) createHostPeer(vw.peerId);
+        }
+        for (var pid in screenShare.peers) {
+          if (!activeViewers[pid]) closeHostPeer(pid);
+        }
+      }
+    } else if (screenShare.role === "viewer") {
+      var inViewers = false;
+      var list = m.viewers || [];
+      for (var j = 0; j < list.length; j++) if (list[j].peerId === screenPeerId) inViewers = true;
+      if (inViewers) {
+        screenShare.pendingWatch = null;
+        if (!screenShare.viewer) startViewerPeer(m.sessionId, m.host.peerId);
+        else {
+          screenShare.viewer.sessionId = m.sessionId;
+          screenShare.viewer.hostPeerId = m.host.peerId;
+        }
+      } else if (!screenShare.pendingWatch) {
+        cleanupViewer();
+        screenShare.role = null;
+      }
+    }
+    if (!prev || !prev.active) {
+      screenShare.localHint = "";
+      if (screenShare.role !== null && screenShare.role !== "viewer") screenShare.error = "";
+    }
+    renderScreenUi();
+  }
+  function onScreenEnded(m) {
+    if (screenShare.role === "host") cleanupHost();
+    if (screenShare.role === "viewer" || screenShare.viewer) cleanupViewer();
+    screenShare.role = null;
+    screenShare.pendingWatch = null;
+    screenShare.shareStarting = false;
+    screenShare.state = inactiveScreenState();
+    screenShare.paused = false;
+    screenShare.pauseKind = null;
+    screenShare.pauseReason = null;
+    screenShare.error = "";
+    screenShare.localHint = m && m.reason === "host_left" ? "共享者已离开，屏幕共享结束" : "屏幕共享已结束";
+    renderScreenUi();
+  }
+  function onScreenError(m) {
+    var text = m && m.text ? String(m.text) : "屏幕共享请求失败";
+    screenShare.error = text;
+    if (screenShare.shareStarting) {
+      screenShare.shareStarting = false;
+      cleanupHost();
+      screenShare.role = null;
+    } else if (screenShare.pendingWatch) {
+      cleanupViewer();
+      screenShare.role = null;
+      screenShare.pendingWatch = null;
+    }
+    renderScreenUi();
+  }
+  $("screenstart").onclick = startScreenSharing;
+  $("screenwatch").onclick = watchScreen;
+  $("screenstop").onclick = function () { stopScreenSharing(true); };
+  $("screenpause").onclick = function () { setHostPaused(true, null, "manual"); };
+  $("screenresume").onclick = function () { setHostPaused(false, null, null); };
+  $("screenunwatch").onclick = stopWatching;
+  $("screenviewstop").onclick = stopWatching;
+  renderScreenUi();
 
   var ddz = { phase: "none", hand: [], selected: {} };
 
@@ -1811,6 +2957,10 @@ try {
   });
   window.addEventListener("beforeunload", function () {
     if (room) markRead();
+    stopScreenOnPageClose();
+  });
+  window.addEventListener("pagehide", function () {
+    stopScreenOnPageClose();
   });
 })();
 </script>
