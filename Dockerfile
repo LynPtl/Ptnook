@@ -4,6 +4,11 @@
 # 为什么不 --omit=dev：wrangler 在 devDependencies 里，运行时需要它。
 FROM node:22-bookworm-slim
 
+# workerd 通过系统 CA 校验证书；slim 镜像不带 ca-certificates，调用 HTTPS 图床会失败。
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 ENV PORT=8080 \
