@@ -155,10 +155,10 @@ docker compose down          # 停止并删除容器，保留数据卷与证书�
 
 ```sh
 cd deploy/aliyun
-chmod +x healthcheck.sh      # 首次克隆若丢失可执行位
-./healthcheck.sh             # 输出 PASS/FAIL/WARN 行；全部通过退出 0
-./healthcheck.sh --quiet     # 只输出 WARN/FAIL 与汇总（适合 cron 日志）
-./healthcheck.sh --ws        # 额外做一次 WebSocket Upgrade 握手检查（默认检查 /healthz）
+sh healthcheck.sh            # 不需要可执行位；输出 PASS/FAIL/WARN 行，全部通过退出 0
+sh healthcheck.sh --quiet    # 只输出 WARN/FAIL 与汇总（适合 cron 日志）
+sh healthcheck.sh --ws       # 额外做一次 WebSocket Upgrade 握手检查（默认检查 /healthz）
+# 也可以 chmod +x healthcheck.sh 后直接 ./healthcheck.sh
 ```
 
 检查项与判定：
@@ -177,7 +177,7 @@ chmod +x healthcheck.sh      # 首次克隆若丢失可执行位
 ```sh
 sudo mkdir -p /var/log
 # crontab -e 加入（按实际仓库路径修改 /opt/ptnook）
-*/5 * * * * cd /opt/ptnook/deploy/aliyun && ./healthcheck.sh --quiet >> /var/log/ptnook-health.log 2>&1 || { echo "$(date -Is) healthcheck failed; restarting chatroom" >> /var/log/ptnook-health.log; cd /opt/ptnook/deploy/aliyun && docker compose restart chatroom >> /var/log/ptnook-health.log 2>&1; }
+*/5 * * * * cd /opt/ptnook/deploy/aliyun && sh healthcheck.sh --quiet >> /var/log/ptnook-health.log 2>&1 || { echo "$(date -Is) healthcheck failed; restarting chatroom" >> /var/log/ptnook-health.log; cd /opt/ptnook/deploy/aliyun && docker compose restart chatroom >> /var/log/ptnook-health.log 2>&1; }
 ```
 
 - 日志位置：`/var/log/ptnook-health.log`（只含 WARN/FAIL 与汇总；建议配置 `logrotate` 或定期归档，避免长期增长）。容器日志仍用 `docker compose logs chatroom` / `caddy` 查看。
