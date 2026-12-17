@@ -911,6 +911,61 @@ describe("前端脚本加载降级与交互策略", () => {
       /if \(renderMd\) \{\s*b\.innerHTML = renderMd\(t\);\s*\} else \{\s*b\.textContent = t;/
     );
   });
+
+  it("主页面支持 /?room=&nick= 预填与自动加入，并复用加入按钮的 joinRoom 流程", async () => {
+    const res = await SELF.fetch("https://example.com/?room=pt&nick=alice");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toContain("text/html");
+    const html = await res.text();
+    // 查询参数由浏览器端 URLSearchParams 解析（已安全解码），并通过 .value 回填输入框。
+    expect(html).toContain("new URLSearchParams(location.search)");
+    expect(html).toContain('params.has("room")');
+    expect(html).toContain('params.has("nick")');
+    expect(html).toMatch(/\$\("room"\)\.value = qRoom\.slice\(0, ROOM_MAX\);/);
+    expect(html).toMatch(/\$\("nick"\)\.value = qNick\.slice\(0, NICK_MAX\);/);
+    expect(html).not.toMatch(/\$\("(?:room|nick)"\)\.innerHTML/);
+    // 手动按钮和 URL 自动加入调用同一 joinRoom，避免复制连接逻辑。
+    expect(html).toContain('$("enter").onclick = function () { joinRoom(); };');
+    expect(html).toContain("function applyJoinQuery()");
+    expect(html).toContain("applyJoinQuery();");
+    expect(html).toMatch(
+      /function joinRoom\(\) \{[\s\S]*?\$\("join"\)\.style\.display = "none";[\s\S]*?\$\("chat"\)\.style\.display = "flex";[\s\S]*?\bconnect\(\);/
+    );
+    // 关键 UI 仍存在，正常首页未退化。
+    expect(html).toContain('id="join"');
+    expect(html).toContain('id="chat"');
+    expect(html).toContain('id="enter"');
+  });
+
+  it("无 room 或参数超长时不自动加入，仅保留预填后的加入表单", async () => {
+    const plain = await (await SELF.fetch("https://example.com/")).text();
+    expect(plain).toContain("if (!hasRoom && !hasNick) return;");
+    expect(plain).toContain("if (!qRoom || roomInvalid || nickInvalid) return;");
+    expect(plain).toContain("var ROOM_MAX = 32;");
+    expect(plain).toContain("var NICK_MAX = 32;");
+    expect(plain).toContain("var roomInvalid = qRoom.length > ROOM_MAX;");
+    expect(plain).toContain("var nickInvalid = qNick.length > NICK_MAX;");
+    // 自动加入只发生在前置校验通过之后，且依赖 joinRoom 内部对空 room 的兜底。
+    const autoIdx = plain.indexOf("if (!qRoom || roomInvalid || nickInvalid) return;");
+    const joinCallIdx = plain.indexOf("joinRoom();", autoIdx);
+    expect(autoIdx).toBeGreaterThan(-1);
+    expect(joinCallIdx).toBeGreaterThan(autoIdx);
+    const joinFnIdx = plain.indexOf("function joinRoom()");
+    expect(plain.indexOf('if (!room) { $("room").focus(); return false; }', joinFnIdx)).toBeGreaterThan(-1);
+  });
+
+  it("特殊字符与 emoji 仅由前端 URLSearchParams 解码，不内联进 HTML", async () => {
+    const res = await SELF.fetch(
+      "https://example.com/?room=%E6%B5%8B%E8%AF%95%20%F0%9F%8E%AE&nick=%3Cimg%20src%3Dx%3E"
+    );
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    // 服务端不读取/回显查询参数：原样 HTML 里不出现解码后的值，由浏览器端安全赋值给 .value。
+    expect(html).not.toContain("测试 🎮");
+    expect(html).not.toContain("<img src=x>");
+    // 未知参数被 URLSearchParams 忽略（只读取 room / nick）。
+    expect(html).not.toContain("params.get(\"foo\")");
+  });
 });
 
 describe("聊天室图片账本", () => {
@@ -1090,6 +1145,16 @@ describe("前端粘贴图片", () => {
     const res = await SELF.fetch("https://example.com/healthz");
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, images: true });
+  });
+
+  it("WebSocket /room/<room> 路由不受首页查询参数影响", async () => {
+    const res = await SELF.fetch("https://example.com/room/param-room?nick=alice", {
+      headers: { Upgrade: "websocket" },
+    });
+    expect(res.status).toBe(101);
+    expect(res.webSocket).toBeTruthy();
+    res.webSocket.accept();
+    res.webSocket.close();
   });
 });
 

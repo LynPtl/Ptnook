@@ -1708,10 +1708,13 @@ if (imagesEnabled) {
     return h + ":" + m;
   }
 
-  $("enter").onclick = function () {
+  var ROOM_MAX = 32;
+  var NICK_MAX = 32;
+  // 表单按钮与 URL 参数自动加入共用同一流程，保证连接、历史、分隔线、图片队列、屏幕共享行为一致。
+  function joinRoom() {
     room = $("room").value.trim();
     nick = $("nick").value.trim();
-    if (!room) { $("room").focus(); return; }
+    if (!room) { $("room").focus(); return false; }
     if (imageQueue) imageQueue.cancelAll();
     teardown();
     manualClose = false;
@@ -1721,7 +1724,29 @@ if (imagesEnabled) {
     $("chat").style.display = "flex";
     $("roomLabel").textContent = "房间：" + room;
     connect();
-  };
+    return true;
+  }
+  $("enter").onclick = function () { joinRoom(); };
+
+  // 支持 /?room=<room>&nick=<nick>（URL 编码）。只做预填与校验；通过后走 joinRoom 自动进入。
+  // 规则：room 必填且 room/nick 均不得超过输入框 maxlength(32)；nick 可省略（与手动加入一致，服务端默认“访客”）。
+  // 任一参数超长或 room 为空时不自动加入，只保留预填后的正常加入表单。
+  function applyJoinQuery() {
+    var params;
+    try { params = new URLSearchParams(location.search); } catch (_) { return; }
+    var hasRoom = params.has("room");
+    var hasNick = params.has("nick");
+    if (!hasRoom && !hasNick) return;
+    var qRoom = (params.get("room") || "").trim();
+    var qNick = (params.get("nick") || "").trim();
+    var roomInvalid = qRoom.length > ROOM_MAX;
+    var nickInvalid = qNick.length > NICK_MAX;
+    if (hasRoom) $("room").value = qRoom.slice(0, ROOM_MAX);
+    if (hasNick) $("nick").value = qNick.slice(0, NICK_MAX);
+    if (!qRoom || roomInvalid || nickInvalid) return;
+    joinRoom();
+  }
+  applyJoinQuery();
 
   $("leave").onclick = function () {
     manualClose = true;
