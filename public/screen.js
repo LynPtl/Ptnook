@@ -33,6 +33,24 @@ export function computeScreenFrameSize(sourceWidth, sourceHeight, maxEdge) {
   };
 }
 
+// 把浏览器 onicecandidate 的 candidate 转为可发送的 JSON；空/end-of-candidates 返回 null。
+// 部分浏览器在收集结束时会给出空字符串 candidate（"" 或 {candidate:""}），不能当作非法信令发给服务端。
+export function serializeIceCandidate(candidate) {
+  if (!candidate || typeof candidate !== "object") return null;
+  if (typeof candidate.candidate !== "string" || !candidate.candidate.trim()) return null;
+  let out = null;
+  if (typeof candidate.toJSON === "function") {
+    try { out = candidate.toJSON(); } catch (_) { out = null; }
+  }
+  if (!out || typeof out !== "object" || typeof out.candidate !== "string" || !out.candidate.trim()) {
+    out = { candidate: candidate.candidate };
+    if (candidate.sdpMid !== undefined) out.sdpMid = candidate.sdpMid;
+    if (candidate.sdpMLineIndex !== undefined) out.sdpMLineIndex = candidate.sdpMLineIndex;
+    if (candidate.usernameFragment !== undefined) out.usernameFragment = candidate.usernameFragment;
+  }
+  return out;
+}
+
 export const SCREEN_CONFIG = Object.freeze({
   maxEdge: 1920,
   maxWidth: 1920,

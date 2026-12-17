@@ -264,8 +264,10 @@ export class ChatRoom extends DurableObject {
     return true;
   }
 
-  screenError(ws, text) {
-    try { ws.send(JSON.stringify({ type: "screen_error", text })); } catch {}
+  screenError(ws, text, scope) {
+    const msg = { type: "screen_error", text };
+    if (scope) msg.scope = scope;
+    try { ws.send(JSON.stringify(msg)); } catch {}
   }
 
   wsByPeerId(peerId) {
@@ -467,9 +469,10 @@ export class ChatRoom extends DurableObject {
 
     // screen_offer / screen_answer / screen_ice：只点对点转发，绝不广播。
     const res = s.route(peerId, obj.type, obj.to, obj.sessionId, obj);
-    if (!res.ok) { this.screenError(ws, res.error); return; }
+    if (!res.ok) { this.screenError(ws, res.error, "signaling"); return; }
+    if (res.noop) return;
     if (!this.sendToPeer(res.targetPeerId, res.message)) {
-      this.screenError(ws, "对方连接不可用");
+      this.screenError(ws, "对方连接不可用", "signaling");
     }
   }
 
@@ -2444,12 +2447,9 @@ try {
       renderScreenUi();
     };
     pc.onicecandidate = function (e) {
-      if (screenShare.peers[viewerPeerId] !== peer || !e.candidate) return;
-      var cand = e.candidate.toJSON ? e.candidate.toJSON() : {
-        candidate: e.candidate.candidate,
-        sdpMid: e.candidate.sdpMid,
-        sdpMLineIndex: e.candidate.sdpMLineIndex
-      };
+      if (screenShare.peers[viewerPeerId] !== peer) return;
+      var cand = screenLib && screenLib.serializeIceCandidate ? screenLib.serializeIceCandidate(e.candidate) : null;
+      if (!cand) return;
       sendScreen("screen_ice", { to: viewerPeerId, sessionId: currentScreenSessionId(), candidate: cand });
     };
     pc.onconnectionstatechange = function () {
@@ -2561,12 +2561,9 @@ try {
     };
     screenShare.viewer = v;
     pc.onicecandidate = function (e) {
-      if (screenShare.viewer !== v || !e.candidate) return;
-      var cand = e.candidate.toJSON ? e.candidate.toJSON() : {
-        candidate: e.candidate.candidate,
-        sdpMid: e.candidate.sdpMid,
-        sdpMLineIndex: e.candidate.sdpMLineIndex
-      };
+      if (screenShare.viewer !== v) return;
+      var cand = screenLib && screenLib.serializeIceCandidate ? screenLib.serializeIceCandidate(e.candidate) : null;
+      if (!cand) return;
       sendScreen("screen_ice", { to: v.hostPeerId, sessionId: v.sessionId, candidate: cand });
     };
     pc.ondatachannel = function (e) {
@@ -2832,6 +2829,13 @@ try {
   }
   function onScreenError(m) {
     var text = m && m.text ? String(m.text) : "屏幕共享请求失败";
+    // 信令阶段（offer/answer/ICE）错误不重置正在进行的共享/观看状态：仅作为提示展示，
+    // 真正结束/失败由 screen_state / screen_ended 决定；启动或加入阶段失败仍走下面的清理。
+    if (m && m.scope === "signaling" && (screenShare.role === "host" || screenShare.role === "viewer")) {
+      screenShare.localHint = text;
+      renderScreenUi();
+      return;
+    }
     screenShare.error = text;
     if (screenShare.shareStarting) {
       screenShare.shareStarting = false;

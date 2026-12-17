@@ -85,21 +85,26 @@ function normalizeSdp(expectedType, sdp) {
 }
 
 function normalizeCandidate(candidate) {
+  // 空/end-of-candidates（浏览器收集结束事件）：安全忽略，不作为错误返回给用户。
+  if (candidate == null) return { ok: true, noop: true };
   if (typeof candidate === "string") {
-    if (!candidate || candidate.length > SCREEN_CANDIDATE_MAX_CHARS) {
+    if (candidate.length > SCREEN_CANDIDATE_MAX_CHARS) {
       return { ok: false, error: "ICE candidate 非法" };
     }
+    if (!candidate.trim()) return { ok: true, noop: true };
     return { ok: true, value: candidate };
   }
-  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+  if (typeof candidate !== "object" || Array.isArray(candidate)) {
     return { ok: false, error: "ICE candidate 非法" };
   }
-  if (typeof candidate.candidate !== "string" || !candidate.candidate) {
+  if (candidate.candidate == null) return { ok: true, noop: true };
+  if (typeof candidate.candidate !== "string") {
     return { ok: false, error: "ICE candidate 非法" };
   }
   if (candidate.candidate.length > SCREEN_CANDIDATE_MAX_CHARS) {
     return { ok: false, error: "ICE candidate 过大" };
   }
+  if (!candidate.candidate.trim()) return { ok: true, noop: true };
   const out = { candidate: candidate.candidate };
   if (candidate.sdpMid != null) {
     if (typeof candidate.sdpMid !== "string" || candidate.sdpMid.length > 128) {
@@ -283,6 +288,7 @@ export class ScreenShareSession {
       }
       const candidate = normalizeCandidate(payload.candidate);
       if (!candidate.ok) return candidate;
+      if (candidate.noop) return { ok: true, noop: true };
       return {
         ok: true,
         targetPeerId: to,

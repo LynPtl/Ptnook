@@ -2,6 +2,15 @@
 
 本项目无既有 CHANGELOG，自本次起按版本记录功能变更。
 
+## 2026-12-17 — 屏幕共享 ICE end-of-candidates 误报修复
+
+### 修复
+- 共享端/观看端 `onicecandidate` 先经 `serializeIceCandidate` 过滤空字符串/缺少有效 `candidate` 字符串的 end-of-candidates 事件，不再发送 `screen_ice`，正常 candidate 字段（`candidate`/`sdpMid`/`sdpMLineIndex`/`usernameFragment`）保持转发。
+- 服务端 `normalizeCandidate` 将空 candidate（`null`、空字符串、`{candidate:""}` 等）识别为安全 no-op，`route` 返回 `{ ok, noop }` 后 `worker.js` 直接忽略、不发送 `screen_error`；超长、畸形、越权与过期 session 的 candidate 仍按原规则拒绝，会话状态不变。
+- 前端 `onScreenError` 对 `scope: "signaling"` 的信令错误不再覆盖正在进行的共享/观看状态（改为非红色提示），真正结束/失败仍由 `screen_state`/`screen_ended` 及启动/加入阶段错误处理。
+- `test/screen.test.js` 新增/补充回归：空 candidate 序列化与 route no-op、正常 candidate 转发、超长/畸形/越权/过期 session 拒绝、集成 WS 不报错不转发且会话不变、页面过滤与错误处理断言。
+
+
 ## 2026-12-17 — 屏幕共享清晰度切换
 
 ### 新增

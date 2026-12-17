@@ -16,6 +16,7 @@ import {
   DEFAULT_SCREEN_QUALITY,
   getScreenQualityPreset,
   computeScreenFrameSize,
+  serializeIceCandidate,
   chunkFrame,
   FrameReassembler,
   probeFrame,
@@ -158,6 +159,30 @@ describe("屏幕分片协议（前端纯逻辑）", () => {
     expect(out.length).toBe(frame.length);
     expect(Array.from(out.slice(0, 20))).toEqual(Array.from(frame.slice(0, 20)));
     expect(out[19999]).toBe(frame[19999]);
+  });
+
+  it("outbound ICE candidate 序列化：过滤空/end-of-candidates，正常 candidate 保留字段", () => {
+    expect(serializeIceCandidate(null)).toBeNull();
+    expect(serializeIceCandidate(undefined)).toBeNull();
+    expect(serializeIceCandidate({})).toBeNull();
+    expect(serializeIceCandidate({ candidate: "" })).toBeNull();
+    expect(serializeIceCandidate({ candidate: "   " })).toBeNull();
+    expect(serializeIceCandidate({ candidate: "", sdpMid: "0", sdpMLineIndex: 0 })).toBeNull();
+    expect(serializeIceCandidate({ candidate: "candidate:1", toJSON: () => ({ candidate: "" }) })).toEqual({ candidate: "candidate:1" });
+    expect(serializeIceCandidate({
+      candidate: "candidate:1 1 udp 1 127.0.0.1 1 typ host",
+      sdpMid: "0",
+      sdpMLineIndex: 0,
+      usernameFragment: "ufrag",
+      toJSON() {
+        return { candidate: this.candidate, sdpMid: this.sdpMid, sdpMLineIndex: this.sdpMLineIndex, usernameFragment: this.usernameFragment };
+      },
+    })).toEqual({
+      candidate: "candidate:1 1 udp 1 127.0.0.1 1 typ host",
+      sdpMid: "0",
+      sdpMLineIndex: 0,
+      usernameFragment: "ufrag",
+    });
   });
 
   it("只保留最新帧：未完成的旧帧被新帧丢弃，迟到旧帧忽略", () => {
@@ -349,6 +374,32 @@ describe("屏幕共享状态机（服务端）", () => {
     expect(s.route("outsider", "screen_offer", "v1", sid, { sdp: { type: "offer", sdp: "x" } }).ok).toBe(false);
   });
 
+  it("空/end-of-candidates 被忽略：route 返回 noop、状态不变；畸形/超长/越权仍拒绝", () => {
+    const s = make();
+    s.start("h1", "A");
+    const sid = s.sessionId;
+    s.watch("v1", "B", sid);
+    const before = s.payload();
+    for (const cand of [null, undefined, "", "   ", { candidate: "" }, { candidate: "  " }, { candidate: null }, {}]) {
+      const hostRes = s.route("h1", "screen_ice", "v1", sid, { candidate: cand });
+      expect(hostRes).toEqual({ ok: true, noop: true });
+      const viewerRes = s.route("v1", "screen_ice", "h1", sid, { candidate: cand });
+      expect(viewerRes).toEqual({ ok: true, noop: true });
+    }
+    expect(s.payload()).toEqual(before);
+
+    // 真正畸形 / 超长 / 越权 / 过期 session 仍拒绝
+    for (const cand of [123, true, [], { candidate: 123 }, { candidate: "x", sdpMid: 5 }, { candidate: "x", sdpMLineIndex: -1 }]) {
+      expect(s.route("h1", "screen_ice", "v1", sid, { candidate: cand }).ok).toBe(false);
+    }
+    expect(s.route("h1", "screen_ice", "v1", sid, { candidate: "x".repeat(2049) }).ok).toBe(false);
+    expect(s.route("h1", "screen_ice", "v1", sid, { candidate: { candidate: "x".repeat(2049) } }).ok).toBe(false);
+    expect(s.route("h1", "screen_ice", "v1", "stale", { candidate: "" }).ok).toBe(false);
+    expect(s.route("outsider", "screen_ice", "v1", sid, { candidate: "" }).ok).toBe(false);
+    expect(s.route("v1", "screen_ice", "v2", sid, { candidate: "" }).ok).toBe(false);
+    expect(s.payload()).toEqual(before);
+  });
+
   it("客户端消息白名单不包含画面帧或服务端下行类型", () => {
     expect(SCREEN_CLIENT_TYPES.has("screen_start")).toBe(true);
     expect(SCREEN_CLIENT_TYPES.has("screen_offer")).toBe(true);
@@ -403,6 +454,10 @@ describe("ChatRoom 屏幕共享集成", () => {
     expect(html).toContain("源窗口可能已最小化");
     expect(html).toContain("当前未配置 TURN");
     // 离开房间前主动发 screen_leave/screen_stop；host 的 DataChannel 瞬断不再误报成全局错误
+    // ICE end-of-candidates 在发送前即过滤；服务端对空 candidate 返回 noop，且信令错误带 scope 不打断观看
+    expect(html).toContain("serializeIceCandidate(e.candidate)");
+    expect(html).not.toContain("!e.candidate");
+    expect(html).toContain('m.scope === "signaling"');
     expect(html).toContain("sendScreen(\"screen_leave\", { sessionId: sid })");
     expect(html).not.toContain("与观看者的数据通道已断开");
     expect(html).not.toContain("与观看者的数据通道出错");
@@ -686,6 +741,37 @@ describe("ChatRoom 屏幕共享集成", () => {
     expect(iceC.from).toBe(aPeer);
     await sleep(60);
     expect(b.msgs.slice(fromB2).some((m) => m.type === "screen_ice")).toBe(false);
+
+    // 空/end-of-candidates ICE 不报错、不转发，也不改变会话状态
+    const fromA5 = a.msgs.length;
+    const fromB3 = b.msgs.length;
+    const fromC5 = c.msgs.length;
+    const beforeIceState = lastState(a);
+    for (const candidate of ["", "   ", { candidate: "" }, { candidate: "", sdpMid: "0", sdpMLineIndex: 0 }, null]) {
+      send(b, { type: "screen_ice", to: aPeer, sessionId: st.sessionId, candidate });
+      send(a, { type: "screen_ice", to: cPeer, sessionId: st.sessionId, candidate });
+    }
+    await sleep(80);
+    expect(a.msgs.slice(fromA5).some((m) => m.type === "screen_error")).toBe(false);
+    expect(b.msgs.slice(fromB3).some((m) => m.type === "screen_error")).toBe(false);
+    expect(a.msgs.slice(fromA5).some((m) => m.type === "screen_ice")).toBe(false);
+    expect(c.msgs.slice(fromC5).some((m) => m.type === "screen_ice")).toBe(false);
+    expect(lastState(a)).toEqual(beforeIceState);
+
+    // 真正畸形/超长的 ICE 仍报错，且只发给操作者、不转发
+    const fromA6 = a.msgs.length;
+    const fromC6 = c.msgs.length;
+    send(a, {
+      type: "screen_ice",
+      to: cPeer,
+      sessionId: st.sessionId,
+      candidate: { candidate: "x".repeat(2049) },
+    });
+    const badIce = await waitMsg(a, fromA6, "screen_error");
+    expect(badIce.text).toContain("ICE candidate");
+    expect(badIce.scope).toBe("signaling");
+    await sleep(60);
+    expect(c.msgs.slice(fromC6).some((m) => m.type === "screen_ice")).toBe(false);
 
     // 普通聊天仍正常；后进者 history 只含聊天，不含屏幕信令/帧
     const fromChat = b.msgs.length;

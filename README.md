@@ -111,7 +111,8 @@ Workers 与 Durable Objects 的免费额度足够自己人小范围使用。
 ### 信令协议（WebSocket，均为 JSON）
 
 客户端 → 服务端：`screen_start`、`screen_stop`、`screen_watch`、`screen_leave`、`screen_status`（暂停/恢复，仅共享者）、`screen_offer`、`screen_answer`、`screen_ice`（后三者携带 `to`/`sessionId`，由服务端只转发给指定 peer）。
-服务端 → 客户端：`screen_hello`（连接级 peerId）、`screen_state`（广播当前共享状态/观看人数/暂停状态）、`screen_viewer_joined`/`screen_viewer_left`（只通知共享者）、`screen_ended`（通知观看者共享结束）、`screen_error`（仅发给操作者）。
+服务端 → 客户端：`screen_hello`（连接级 peerId）、`screen_state`（广播当前共享状态/观看人数/暂停状态）、`screen_viewer_joined`/`screen_viewer_left`（只通知共享者）、`screen_ended`（通知观看者共享结束）、`screen_error`（仅发给操作者；信令阶段错误带 `scope: "signaling"`，不打断已建立的共享/观看）。
+- 浏览器 ICE 收集结束时的空 candidate（end-of-candidates，`""` 或缺少有效 `candidate` 字符串）在发送前即过滤，服务端也安全忽略，不显示为错误；正常 candidate 仍点对点转发，超长/畸形/越权/过期会话仍拒绝。
 服务端不接受 `screen_frame`，不转发任何画面数据；会话只存在 Durable Object 内存中（并临时镜像在共享者 WebSocket attachment 里以跨 hibernation 恢复，不写入 storage），服务重启/连接断开/房间清空后状态自然清空。
 
 ### 已知限制
