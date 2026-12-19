@@ -12,6 +12,18 @@ import {
   normalizeStunUrls,
   screenStateMsg,
 } from "./screen.js";
+import {
+  DanmakuBoard,
+  DANMAKU_CLIENT_TYPES,
+  DANMAKU_WIRE_MAX_CHARS,
+  DANMAKU_RATE_WINDOW_MS,
+  DANMAKU_RATE_MAX,
+  sanitizeDanmakuText,
+  danmakuParticipantRole,
+  danmakuMsg,
+  danmakuHistoryMsg,
+  danmakuErrorMsg,
+} from "./danmaku.js";
 // 注意：不再 import renderMd。前端经 /markdown.js 的 ES module import 引入，
 // 服务端无需持有它（public/markdown.js 是唯一源）。
 
@@ -24,6 +36,9 @@ export class ChatRoom extends DurableObject {
     // 屏幕共享会话只存内存，不落盘；服务重启即清空。
     this.screenShare = new ScreenShareSession();
     this.screenRates = new Map();
+    // 弹幕板只属于当前这一场屏幕共享，同样只存内存；散场/空房即清空。
+    this.danmaku = new DanmakuBoard();
+    this.danmakuRates = new Map();
     // 从 hibernation 恢复：无需额外 sessions map，用 ctx.getWebSockets() 即可
   }
 
@@ -93,6 +108,10 @@ export class ChatRoom extends DurableObject {
       await this.handleScreen(ws, message, obj);
       return;
     }
+    if (obj && typeof obj.type === "string" && obj.type.startsWith("danmaku_")) {
+      await this.handleDanmaku(ws, message, obj);
+      return;
+    }
     if (obj && typeof obj.type === "string" && obj.type.startsWith("ddz_")) {
       await this.handleDdz(ws, obj);
       return;
@@ -114,7 +133,10 @@ export class ChatRoom extends DurableObject {
     const att = ws.deserializeAttachment() || {};
     const nick = att.nick || "访客";
     this.endScreenForDisconnect(att.peerId, att);
-    if (att.peerId) this.screenRates.delete(att.peerId);
+    if (att.peerId) {
+      this.screenRates.delete(att.peerId);
+      this.danmakuRates.delete(att.peerId);
+    }
     try {
       ws.close(code, reason);
     } catch {}
@@ -136,6 +158,8 @@ export class ChatRoom extends DurableObject {
     if (this.ctx.getWebSockets().length !== 0) return;
     this.screenShare = new ScreenShareSession();
     this.screenRates.clear();
+    this.danmaku.reset(null);
+    this.danmakuRates.clear();
     await this.purgeImages();
     await this.ctx.storage.delete("history");
     await this.ctx.storage.delete("ddz");
@@ -309,6 +333,11 @@ export class ChatRoom extends DurableObject {
       pauseReason: s.pauseReason,
       viewers: [...s.viewers.values()].map((v) => ({ peerId: v.peerId, nick: v.nick })),
     };
+    // 弹幕板跟着会话一起镜像，休眠醒来后仍能恢复最近的 30 条。
+    att.danmaku = {
+      sessionId: s.sessionId,
+      items: this.danmaku.sessionId === s.sessionId ? this.danmaku.snapshot() : [],
+    };
     try { hostWs.serializeAttachment(att); } catch {}
   }
 
@@ -316,8 +345,9 @@ export class ChatRoom extends DurableObject {
     const hostWs = this.wsByPeerId(hostPeerId);
     if (!hostWs) return;
     const att = this.screenAttachment(hostWs);
-    if (!att.screenSession) return;
+    if (!att.screenSession && !att.danmaku) return;
     delete att.screenSession;
+    delete att.danmaku;
     try { hostWs.serializeAttachment(att); } catch {}
   }
 
@@ -340,6 +370,7 @@ export class ChatRoom extends DurableObject {
       const saved = att.screenSession;
       const savedViewers = Array.isArray(saved.viewers) ? saved.viewers : [];
       if (!this.screenShare.restore(att.peerId, att.nick, saved, live)) continue;
+      this.danmaku.restore(saved.sessionId, att.danmaku && att.danmaku.items);
       // 休眠期间掉线的 viewer 从会话里剔除，通知共享者关闭对应 PeerConnection。
       const dropped = savedViewers.filter((v) => v && v.peerId && !this.screenShare.viewers.has(v.peerId));
       if (dropped.length) {
@@ -359,6 +390,7 @@ export class ChatRoom extends DurableObject {
 
   endScreenWithReason(ended, reason) {
     this.clearHostScreenAttachment(ended.hostPeerId);
+    this.danmaku.reset(null);
     for (const viewer of ended.viewers) {
       this.sendToPeer(viewer.peerId, { type: "screen_ended", sessionId: ended.sessionId, reason });
     }
@@ -414,6 +446,7 @@ export class ChatRoom extends DurableObject {
     if (obj.type === "screen_start") {
       const res = s.start(peerId, nick);
       if (!res.ok) { this.screenError(ws, res.error); return; }
+      this.danmaku.reset(s.sessionId);
       this.syncHostScreenAttachment();
       this.broadcast(screenStateMsg(s));
       return;
@@ -431,6 +464,9 @@ export class ChatRoom extends DurableObject {
         });
       }
       this.broadcast(screenStateMsg(s));
+      // 新观看者入座后补发本场弹幕的最近 30 条（独立通道，不进聊天历史）。
+      if (this.danmaku.sessionId !== s.sessionId) this.danmaku.reset(s.sessionId);
+      try { ws.send(danmakuHistoryMsg(s.sessionId, this.danmaku.items)); } catch {}
       return;
     }
 
@@ -474,6 +510,56 @@ export class ChatRoom extends DurableObject {
     if (!this.sendToPeer(res.targetPeerId, res.message)) {
       this.screenError(ws, "对方连接不可用", "signaling");
     }
+  }
+
+  // ===== 弹幕（直播互动）：独立通道，不进聊天历史，只发给本场共享的参与者 =====
+  allowDanmakuRate(peerId) {
+    const now = Date.now();
+    let r = this.danmakuRates.get(peerId);
+    if (!r || now - r.start >= DANMAKU_RATE_WINDOW_MS) {
+      r = { start: now, n: 0 };
+      this.danmakuRates.set(peerId, r);
+    }
+    if (r.n >= DANMAKU_RATE_MAX) return false;
+    r.n += 1;
+    return true;
+  }
+
+  danmakuError(ws, text) {
+    try { ws.send(danmakuErrorMsg(text)); } catch {}
+  }
+
+  // 只发给共享者与本场观看者；房间里的其他人收不到弹幕。
+  sendDanmakuToParticipants(session, payload) {
+    const targets = [session.hostPeerId, ...session.viewers.keys()];
+    for (const peerId of targets) {
+      const ws = this.wsByPeerId(peerId);
+      if (!ws) continue;
+      try { ws.send(payload); } catch {}
+    }
+  }
+
+  async handleDanmaku(ws, raw, obj) {
+    const att = ws.deserializeAttachment() || {};
+    const peerId = att.peerId;
+    const nick = att.nick || "访客";
+    if (!peerId) { this.danmakuError(ws, "未加入房间"); return; }
+    if (raw.length > DANMAKU_WIRE_MAX_CHARS) { this.danmakuError(ws, "弹幕过长"); return; }
+    if (!DANMAKU_CLIENT_TYPES.has(obj.type)) { this.danmakuError(ws, "未知弹幕消息"); return; }
+    if (!this.allowDanmakuRate(peerId)) { this.danmakuError(ws, "弹幕发送太频繁，请稍后再试"); return; }
+    this.ensureScreenSession();
+    const s = this.screenShare;
+    if (!s.active) { this.danmakuError(ws, "当前没有屏幕共享"); return; }
+    if (obj.sessionId !== s.sessionId) { this.danmakuError(ws, "该屏幕共享已结束"); return; }
+    const role = danmakuParticipantRole(s, peerId);
+    if (!role) { this.danmakuError(ws, "只有共享者和观看者可以发送弹幕"); return; }
+    const text = sanitizeDanmakuText(obj.text);
+    if (text === null) { this.danmakuError(ws, "弹幕内容不能为空"); return; }
+    if (this.danmaku.sessionId !== s.sessionId) this.danmaku.reset(s.sessionId);
+    const item = this.danmaku.post({ from: peerId, nick, role, text, ts: Date.now() });
+    if (!item) { this.danmakuError(ws, "弹幕内容不能为空"); return; }
+    this.syncHostScreenAttachment();
+    this.sendDanmakuToParticipants(s, danmakuMsg(s.sessionId, item));
   }
 
   cardText(c) { return c === "x" ? "小王" : c === "X" ? "大王" : c; }
@@ -1467,7 +1553,7 @@ export function renderPage(imagesEnabled, stunUrls = ["stun:stun.cloudflare.com:
   #screenviewhead button:hover { background: #555; }
   #screenviewstatus { color: #ddd; }
   #screenviewstatus.err { color: #ff9b8f; }
-  #screenviewstage { display: flex; justify-content: center; align-items: center; background: #000; border: 1px solid #333; border-radius: 6px; width: min(100%, 1600px); height: min(75vh, 900px); min-width: 240px; min-height: 160px; max-width: 100%; max-height: 75vh; margin: 0 auto; overflow: hidden; resize: both; }
+  #screenviewstage { position: relative; display: flex; justify-content: center; align-items: center; background: #000; border: 1px solid #333; border-radius: 6px; width: min(100%, 1600px); height: min(75vh, 900px); min-width: 240px; min-height: 160px; max-width: 100%; max-height: 75vh; margin: 0 auto; overflow: hidden; resize: both; }
   #screenframe { display: none; width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; image-rendering: auto; }
   #screenview:fullscreen #screenviewstage { flex: 1; width: 100%; height: auto; max-width: none; max-height: none; min-height: 0; resize: none; margin: 0; }
   #screenview:fullscreen #screenframe { width: 100%; height: 100%; max-width: none; max-height: none; }
@@ -1476,10 +1562,10 @@ export function renderPage(imagesEnabled, stunUrls = ["stun:stun.cloudflare.com:
   #screenfloatwin { display: none; position: fixed; right: 24px; top: 140px; width: 480px; height: 300px; min-width: 240px; min-height: 160px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); background: #111; color: #fff; border: 1px solid #555; border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.45); z-index: 9999; overflow: hidden; resize: both; flex-direction: column; }
   #screenfloatwin.open { display: flex; }
   #screenfloathead { display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: #222; cursor: move; user-select: none; font-size: 12px; flex: 0 0 auto; touch-action: none; }
-  #screenfloatstatus { margin-right: auto; color: #ddd; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #screenfloathead button { padding: 4px 8px; font-size: 12px; background: #444; }
+  #screenfloatstatus { margin-right: auto; min-width: 0; flex: 0 1 auto; color: #ddd; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #screenfloathead button { flex: 0 0 auto; padding: 4px 8px; font-size: 12px; background: #444; white-space: nowrap; }
   #screenfloathead button:hover { background: #555; }
-  #screenfloatbody { flex: 1; min-height: 0; background: #000; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  #screenfloatbody { position: relative; flex: 1; min-height: 0; background: #000; display: flex; align-items: center; justify-content: center; overflow: hidden; }
   #screenfloatimg { display: none; width: 100%; height: 100%; object-fit: contain; image-rendering: auto; }
 </style>
 </head>
@@ -1514,6 +1600,7 @@ export function renderPage(imagesEnabled, stunUrls = ["stun:stun.cloudflare.com:
         <button id="screenpause" type="button" style="display:none">暂停</button>
         <button id="screenresume" type="button" style="display:none">恢复</button>
         <button id="screenunwatch" type="button" style="display:none">停止观看</button>
+        <button id="screendanmaku" type="button" style="display:none" title="打开/关闭弹幕聊天区">弹幕</button>
       </span>
     </div>
     <div id="screenview">
@@ -1522,6 +1609,7 @@ export function renderPage(imagesEnabled, stunUrls = ["stun:stun.cloudflare.com:
         <span id="screenviewbtns">
           <button id="screenfullscreen" type="button" title="全屏观看 / 退出全屏">全屏</button>
           <button id="screenfloat" type="button" title="在画中画或可拖拽悬浮窗中观看">悬浮窗</button>
+          <button id="screenviewdanmaku" type="button" title="打开/关闭弹幕聊天区">弹幕</button>
           <button id="screenviewstop" type="button" title="停止观看并关闭画面">停止观看</button>
         </span>
       </div>
@@ -1577,6 +1665,13 @@ try {
 } catch (err) {
   console.error("screen.js 加载失败，屏幕共享不可用", err);
 }
+let danmakuLib = null;
+// 弹幕模块只承载纯逻辑（面板几何与条数上限）。动态 import 失败时仅禁用弹幕，聊天与屏幕共享不受影响。
+try {
+  danmakuLib = await import("/danmaku.js");
+} catch (err) {
+  console.error("danmaku.js 加载失败，弹幕功能不可用", err);
+}
 let imageUploadLib = null;
 // 图片预处理与后台上传队列。未配置图床时不加载；加载失败仅禁用图片上传，聊天不受影响。
 if (imagesEnabled) {
@@ -1612,8 +1707,14 @@ if (imagesEnabled) {
     paused: false, pauseKind: null, pauseReason: null,
     peers: {},
     viewer: null,
-    pipWindow: null, pipImg: null, pipStatus: null,
-    floatWin: null, floatImg: null, floatStatus: null, floatDragCleanup: null
+    pipWindow: null, pipImg: null, pipStatus: null, pipStage: null, pipDanmakuBtn: null,
+    floatWin: null, floatImg: null, floatStatus: null, floatDragCleanup: null, floatDanmakuBtn: null
+  };
+  // 弹幕（直播互动）状态。必须和 screenShare 放在一起：URL 参数自动进房时
+  // applyJoinQuery -> joinRoom -> teardown -> cleanupScreenLocal 会先于弹幕区块执行。
+  var danmaku = {
+    open: false, sessionId: null, items: [], dirty: false, stick: true,
+    hint: "", hintTimer: null, view: null, geom: {}, hostPip: null, hostFloat: null
   };
   function inactiveScreenState() {
     return { type: "screen_state", active: false, sessionId: null, host: null, viewers: [], viewerCount: 0, paused: false, pauseReason: null, startedAt: null };
@@ -1814,6 +1915,9 @@ if (imagesEnabled) {
       else if (m.type === "screen_answer") onScreenAnswer(m);
       else if (m.type === "screen_ice") onScreenIce(m);
       else if (m.type === "screen_error") onScreenError(m);
+      else if (m.type === "danmaku_history") onDanmakuHistory(m);
+      else if (m.type === "danmaku_msg") onDanmakuMsg(m);
+      else if (m.type === "danmaku_error") onDanmakuError(m);
     };
     ws.onclose = function () {
       ws = null;
@@ -1888,6 +1992,8 @@ if (imagesEnabled) {
     screenShare.pipWindow = null;
     screenShare.pipImg = null;
     screenShare.pipStatus = null;
+    screenShare.pipStage = null;
+    screenShare.pipDanmakuBtn = null;
     renderScreenUi();
   }
   function closeScreenPip() {
@@ -1895,6 +2001,8 @@ if (imagesEnabled) {
     screenShare.pipWindow = null;
     screenShare.pipImg = null;
     screenShare.pipStatus = null;
+    screenShare.pipStage = null;
+    screenShare.pipDanmakuBtn = null;
     if (w) {
       try { w.removeEventListener("pagehide", onScreenPipPageHide); } catch (_) {}
       try { w.close(); } catch (_) {}
@@ -1909,6 +2017,7 @@ if (imagesEnabled) {
     screenShare.floatWin = null;
     screenShare.floatImg = null;
     screenShare.floatStatus = null;
+    screenShare.floatDanmakuBtn = null;
     if (w && w.parentNode) w.parentNode.removeChild(w);
   }
   function closeScreenPlaybackWindows() {
@@ -1987,7 +2096,10 @@ if (imagesEnabled) {
     var close = document.createElement("button");
     close.type = "button"; close.textContent = "关闭"; close.title = "停止观看并关闭悬浮窗";
     close.onclick = function (ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); stopWatching(); };
-    head.appendChild(st); head.appendChild(fs); head.appendChild(back); head.appendChild(close);
+    var dm = document.createElement("button");
+    dm.type = "button"; dm.textContent = "弹幕"; dm.title = "打开/关闭弹幕聊天区";
+    dm.onclick = function (ev) { if (ev && ev.stopPropagation) ev.stopPropagation(); setDanmakuOpen(!danmaku.open); };
+    head.appendChild(st); head.appendChild(fs); head.appendChild(back); head.appendChild(dm); head.appendChild(close);
     var body = document.createElement("div");
     body.id = "screenfloatbody";
     var img = document.createElement("img");
@@ -1998,6 +2110,7 @@ if (imagesEnabled) {
     screenShare.floatWin = w;
     screenShare.floatImg = img;
     screenShare.floatStatus = st;
+    screenShare.floatDanmakuBtn = dm;
     var dragging = null;
     function onPointerDown(ev) {
       if (ev.button !== undefined && ev.button !== 0) return;
@@ -2045,20 +2158,23 @@ if (imagesEnabled) {
       var doc = pipWin.document;
       doc.title = "屏幕共享悬浮窗";
       var style = doc.createElement("style");
-      style.textContent = "html,body{margin:0;height:100%;background:#000;color:#fff;font-family:-apple-system,system-ui,sans-serif;overflow:hidden}body{display:flex;flex-direction:column}.bar{display:flex;align-items:center;gap:6px;padding:6px 8px;background:#222;font-size:12px;flex:0 0 auto}.st{margin-right:auto;color:#ddd;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.bar button{border:0;border-radius:6px;padding:4px 8px;font-size:12px;background:#444;color:#fff;cursor:pointer}.bar button:hover{background:#555}.stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#000}img{width:100%;height:100%;object-fit:contain;display:none}";
+      style.textContent = "html,body{margin:0;height:100%;background:#000;color:#fff;font-family:-apple-system,system-ui,sans-serif;overflow:hidden}body{display:flex;flex-direction:column}.bar{display:flex;align-items:center;gap:6px;padding:6px 8px;background:#222;font-size:12px;flex:0 0 auto}.st{margin-right:auto;min-width:0;flex:0 1 auto;color:#ddd;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.bar button{flex:0 0 auto;border:0;border-radius:6px;padding:4px 8px;font-size:12px;background:#444;color:#fff;cursor:pointer;white-space:nowrap}.bar button:hover{background:#555}.bar button.dm-on{background:#2f6feb}.stage{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#000}img{width:100%;height:100%;object-fit:contain;display:none}";
       doc.head.appendChild(style);
       var bar = doc.createElement("div");
       bar.className = "bar";
       var st = doc.createElement("span");
       st.className = "st";
       st.textContent = "观看中";
+      var dm = doc.createElement("button");
+      dm.type = "button"; dm.textContent = "弹幕"; dm.title = "打开/关闭弹幕聊天区";
+      dm.onclick = function () { setDanmakuOpen(!danmaku.open); };
       var back = doc.createElement("button");
       back.type = "button"; back.textContent = "退出悬浮";
       back.onclick = function () { closeScreenPip(); renderScreenUi(); };
       var stop = doc.createElement("button");
       stop.type = "button"; stop.textContent = "停止观看";
       stop.onclick = function () { stopWatching(); };
-      bar.appendChild(st); bar.appendChild(back); bar.appendChild(stop);
+      bar.appendChild(st); bar.appendChild(dm); bar.appendChild(back); bar.appendChild(stop);
       doc.body.appendChild(bar);
       var stage = doc.createElement("div");
       stage.className = "stage";
@@ -2069,6 +2185,8 @@ if (imagesEnabled) {
       screenShare.pipWindow = pipWin;
       screenShare.pipImg = img;
       screenShare.pipStatus = st;
+      screenShare.pipStage = stage;
+      screenShare.pipDanmakuBtn = dm;
       pipWin.addEventListener("pagehide", onScreenPipPageHide);
       screenShare.localHint = "";
       updateScreenPlaybackUi();
@@ -2159,6 +2277,7 @@ if (imagesEnabled) {
       }
     }
     updateScreenPlaybackUi();
+    syncDanmakuUi();
   }
   function resetHostFrameState() {
     screenShare.frameId = 0;
@@ -2244,6 +2363,7 @@ if (imagesEnabled) {
   function cleanupScreenLocal() {
     cleanupHost();
     cleanupViewer();
+    resetDanmaku();
     screenShare.role = null;
     screenShare.pendingWatch = null;
     screenShare.shareStarting = false;
@@ -2784,6 +2904,7 @@ if (imagesEnabled) {
       sendScreen("screen_leave", { sessionId: st.sessionId });
     }
     cleanupViewer();
+    resetDanmaku();
     screenShare.role = null;
     screenShare.pendingWatch = null;
     screenShare.error = "";
@@ -2796,6 +2917,7 @@ if (imagesEnabled) {
       sendScreen("screen_stop", { sessionId: st.sessionId });
     }
     cleanupHost();
+    resetDanmaku();
     if (screenShare.role === "host") screenShare.role = null;
     screenShare.shareStarting = false;
     screenShare.paused = false;
@@ -2814,6 +2936,7 @@ if (imagesEnabled) {
     if (!m.active) {
       if (screenShare.role === "host" || screenShare.stream) cleanupHost();
       if (screenShare.role === "viewer" || screenShare.viewer) cleanupViewer();
+      resetDanmaku();
       screenShare.role = null;
       screenShare.pendingWatch = null;
       screenShare.shareStarting = false;
@@ -2891,6 +3014,7 @@ if (imagesEnabled) {
   function onScreenEnded(m) {
     if (screenShare.role === "host") cleanupHost();
     if (screenShare.role === "viewer" || screenShare.viewer) cleanupViewer();
+    resetDanmaku();
     screenShare.role = null;
     screenShare.pendingWatch = null;
     screenShare.shareStarting = false;
@@ -2923,6 +3047,520 @@ if (imagesEnabled) {
     }
     renderScreenUi();
   }
+  // ===== 弹幕（直播互动）独立聊天区 =====
+  // 与聊天室主体不互通：消息走 danmaku_* 通道，不进 #messages，也不读写聊天历史。
+  // 同一时刻面板只挂在当前这一种界面里：观众为页面内停靠 / 全屏 / 画中画 / 页面内悬浮窗，
+  // 主播为悬浮框（Document PiP，不支持或打开失败时回退为页面内可拖拽、可调整大小的悬浮窗）。
+  // 样式只有这一份：主文档与画中画文档都注入它；面板不提供透明度调节。
+  var DANMAKU_CSS = [
+    ".dm-panel{position:absolute;z-index:5;display:flex;flex-direction:column;min-width:0;min-height:0;color:#f2f4f7;font-size:13px;line-height:1.55;-webkit-font-smoothing:antialiased}",
+    ".dm-panel.dm-fill{position:relative;width:100%;height:100%}",
+    ".dm-inner{flex:1 1 auto;min-width:0;min-height:0;display:flex;flex-direction:column;border:1px solid rgba(255,255,255,.08);border-radius:14px;background:rgba(20,22,26,.92);box-shadow:0 16px 44px rgba(0,0,0,.4);overflow:hidden}",
+    ".dm-fill .dm-inner{border:0;border-radius:0;box-shadow:none;background:#14161a}",
+    ".dm-head{flex:0 0 44px;display:flex;align-items:center;gap:5px;padding:0 8px 0 14px;border-bottom:1px solid rgba(255,255,255,.08)}",
+    ".dm-head h2{margin:0;flex:0 0 auto;font-size:13.5px;font-weight:600;letter-spacing:.3px;white-space:nowrap}",
+    ".dm-spacer{flex:1 1 auto;min-width:0}",
+    ".dm-icon{flex:0 0 auto;display:flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:7px;background:transparent;color:rgba(255,255,255,.58);font-size:15px;line-height:1;cursor:pointer}",
+    ".dm-icon:hover{background:rgba(255,255,255,.08);color:#f2f4f7}",
+    ".dm-body{flex:1 1 auto;min-height:0;padding:13px 14px;overflow-x:hidden;overflow-y:auto}",
+    ".dm-empty{display:flex;align-items:center;justify-content:center;height:100%;padding:0 12px;text-align:center;font-size:12.5px;line-height:1.8;color:rgba(255,255,255,.36)}",
+    ".dm-msgs{display:flex;flex-direction:column;gap:10px}",
+    ".dm-msg{font-size:13px;line-height:1.55;color:#f2f4f7;word-break:break-word;overflow-wrap:anywhere}",
+    ".dm-nick{margin-right:5px;font-size:11.5px;color:#9dbeff}",
+    ".dm-tag{margin-right:5px;padding:2px 4px;border:1px solid rgba(76,141,255,.45);border-radius:4px;font-size:9.5px;line-height:1;color:#9dbeff;vertical-align:1px}",
+    ".dm-msg.self .dm-nick{color:rgba(255,255,255,.58)}",
+    ".dm-input{flex:0 0 auto;display:flex;align-items:center;gap:4px;height:36px;margin:9px 10px 10px;padding:0 5px 0 12px;border-radius:10px;background:rgba(255,255,255,.08)}",
+    ".dm-input input{flex:1 1 auto;min-width:0;border:0;outline:0;background:transparent;color:#f2f4f7;font:inherit;font-size:13px}",
+    ".dm-input input::placeholder{color:rgba(255,255,255,.36)}",
+    ".dm-input button{flex:0 0 auto;padding:5px 8px;border:0;border-radius:7px;background:transparent;color:#4c8dff;font:inherit;font-size:13px;font-weight:600;cursor:pointer}",
+    ".dm-input button:hover{background:rgba(76,141,255,.16)}",
+    ".dm-hint{flex:0 0 auto;padding:0 12px 8px;font-size:11.5px;color:#ff9b8f}",
+    ".dm-hint:empty{display:none}",
+    ".dm-drag{cursor:move}",
+    ".dm-handle{position:absolute;z-index:6;touch-action:none}",
+    ".dm-handle.dm-h-n{left:8px;right:8px;top:-6px;height:8px;cursor:ns-resize}",
+    ".dm-handle.dm-h-s{left:8px;right:8px;bottom:-6px;height:8px;cursor:ns-resize}",
+    ".dm-handle.dm-h-w{top:8px;bottom:8px;left:-6px;width:8px;cursor:ew-resize}",
+    ".dm-handle.dm-h-e{top:8px;bottom:8px;right:-6px;width:8px;cursor:ew-resize}",
+    ".dm-handle.dm-h-ne{right:-6px;top:-6px;width:14px;height:14px;cursor:nesw-resize}",
+    ".dm-handle.dm-h-nw{left:-6px;top:-6px;width:14px;height:14px;cursor:nwse-resize}",
+    ".dm-handle.dm-h-se{right:-6px;bottom:-6px;width:14px;height:14px;cursor:nwse-resize}",
+    ".dm-handle.dm-h-sw{left:-6px;bottom:-6px;width:14px;height:14px;cursor:nesw-resize}",
+    "#danmakufloatwin{display:none;position:fixed;right:24px;top:140px;width:360px;height:460px;min-width:240px;min-height:220px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);border:1px solid #555;border-radius:12px;background:#14161a;color:#f2f4f7;box-shadow:0 8px 30px rgba(0,0,0,.45);z-index:9999;overflow:hidden;resize:both}",
+    "#danmakufloatwin.open{display:block}",
+    "#screenbar button.dm-on{background:#0b3fb8;box-shadow:inset 0 0 0 2px rgba(255,255,255,.85)}",
+    "#screenviewhead button.dm-on,#screenfloathead button.dm-on{background:#2f6feb}",
+  ].join("\\n");
+
+  function ensureDanmakuStyle(doc) {
+    if (!doc || !doc.head || doc.getElementById("danmaku-style")) return;
+    var st = doc.createElement("style");
+    st.id = "danmaku-style";
+    st.textContent = DANMAKU_CSS;
+    doc.head.appendChild(st);
+  }
+  ensureDanmakuStyle(document);
+
+  function danmakuRole() {
+    if (!currentScreenSessionId()) return null;
+    return screenShare.role === "host" || screenShare.role === "viewer" ? screenShare.role : null;
+  }
+  // 面板当前应挂在哪：观众跟随观看方式（画中画 / 页面内悬浮窗 / 全屏 / 页面内），
+  // 主播跟随自己的悬浮框；其余情况没有挂载点。
+  function danmakuSurface() {
+    var role = danmakuRole();
+    if (role === "host") {
+      if (danmaku.hostPip) return { key: "host-pip", mode: "fill", doc: danmaku.hostPip.document, container: danmaku.hostPip.document.body, drag: null };
+      if (danmaku.hostFloat) return { key: "host-float", mode: "fill", doc: document, container: danmaku.hostFloat, drag: danmaku.hostFloat };
+      return null;
+    }
+    if (role !== "viewer") return null;
+    if (screenShare.pipWindow && screenShare.pipStage) {
+      return { key: "pip", mode: "float", doc: screenShare.pipWindow.document, container: screenShare.pipStage, drag: null };
+    }
+    if (screenShare.floatWin) {
+      return { key: "float", mode: "float", doc: document, container: screenShare.floatWin.querySelector("#screenfloatbody"), drag: null };
+    }
+    if (document.fullscreenElement === $("screenview")) {
+      return { key: "full", mode: "overlay", doc: document, container: $("screenviewstage"), drag: null };
+    }
+    return { key: "page", mode: "dock", doc: document, container: $("screenviewstage"), drag: null };
+  }
+  function danmakuBounds(view) {
+    return { w: view.container.clientWidth, h: view.container.clientHeight };
+  }
+  // 页面内停靠：画面区域只占面板左缘以左；关闭弹幕后清掉内边距，画面恢复原样。
+  function applyDanmakuDock() {
+    var stage = $("screenviewstage");
+    if (!stage) return;
+    var v = danmaku.view;
+    if (v && v.mode === "dock" && v.rect && v.container === stage) {
+      stage.style.paddingRight = Math.max(0, Math.round(danmakuBounds(v).w - v.rect.x + danmakuLib.DANMAKU_PANEL.gap)) + "px";
+    } else if (stage.style.paddingRight) {
+      stage.style.paddingRight = "";
+    }
+  }
+  function setDanmakuRect(view, rect) {
+    var prev = view.rect;
+    if (prev && prev.x === rect.x && prev.y === rect.y && prev.w === rect.w && prev.h === rect.h) return;
+    view.rect = rect;
+    var st = view.root.style;
+    st.left = rect.x + "px";
+    st.top = rect.y + "px";
+    st.width = rect.w + "px";
+    st.height = rect.h + "px";
+    if (view.mode === "dock") applyDanmakuDock();
+  }
+  function layoutDanmakuView(view) {
+    if (view.mode === "fill") return;
+    var b = danmakuBounds(view);
+    if (b.w <= 0 || b.h <= 0) return;
+    var limits = danmakuLib.panelLimits(b, view.mode);
+    var g = danmaku.geom[view.key];
+    var rect = g ? danmakuLib.placePanelRect(g, b, limits) : danmakuLib.defaultPanelRect(view.mode, b, limits);
+    setDanmakuRect(view, danmakuLib.clampPanelRect(rect, b, limits));
+  }
+  // 拖动期间把 move/up 挂到文档上：指针移出手柄、甚至指针捕获不可用时也不会丢事件。
+  function bindDanmakuDrag(view, onMove, onUp) {
+    var doc = view.doc;
+    var bound = false;
+    function bind() {
+      if (bound) return;
+      bound = true;
+      doc.addEventListener("pointermove", onMove, true);
+      doc.addEventListener("pointerup", onUp, true);
+      doc.addEventListener("pointercancel", onUp, true);
+    }
+    function unbind() {
+      if (!bound) return;
+      bound = false;
+      doc.removeEventListener("pointermove", onMove, true);
+      doc.removeEventListener("pointerup", onUp, true);
+      doc.removeEventListener("pointercancel", onUp, true);
+    }
+    return { bind: bind, unbind: unbind };
+  }
+  // 鼠标放在面板边缘/角上拖动即可调整大小（只移动被拖动的那条边，对侧不动）。
+  function attachDanmakuResize(view) {
+    var dirs = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
+    // 页面内停靠时右缘贴着展示区，右侧手柄没有意义，右下角还是展示区自己的缩放角；
+    // 页面内悬浮窗的右下角同样是窗口自己的缩放角，不抢它。
+    if (view.key === "page") dirs = ["w", "n", "s", "nw", "sw"];
+    else if (view.key === "float") dirs = ["n", "s", "e", "w", "ne", "nw", "sw"];
+    dirs.forEach(function (dir) {
+      var h = view.doc.createElement("div");
+      h.className = "dm-handle dm-h-" + dir;
+      view.root.appendChild(h);
+      var drag = null;
+      var listeners = null;
+      function onDown(ev) {
+        if (ev.button !== undefined && ev.button !== 0) return;
+        if (!view.rect || drag) return;
+        drag = { x: ev.clientX, y: ev.clientY, rect: { x: view.rect.x, y: view.rect.y, w: view.rect.w, h: view.rect.h } };
+        view.dragging = true;
+        try { h.setPointerCapture(ev.pointerId); } catch (_) {}
+        listeners.bind();
+        if (ev.preventDefault) ev.preventDefault();
+        if (ev.stopPropagation) ev.stopPropagation();
+      }
+      function onMove(ev) {
+        if (!drag) return;
+        var b = danmakuBounds(view);
+        if (b.w <= 0 || b.h <= 0) return;
+        var limits = danmakuLib.panelLimits(b, view.mode);
+        setDanmakuRect(view, danmakuLib.resizePanelRect(drag.rect, dir, ev.clientX - drag.x, ev.clientY - drag.y, b, limits));
+      }
+      function onUp(ev) {
+        if (!drag) return;
+        drag = null;
+        view.dragging = false;
+        listeners.unbind();
+        try { h.releasePointerCapture(ev.pointerId); } catch (_) {}
+        if (!view.rect) return;
+        var autoH = (view.mode === "dock" || view.mode === "overlay") && dir.indexOf("n") < 0 && dir.indexOf("s") < 0;
+        danmaku.geom[view.key] = danmakuLib.anchorPanelRect(view.rect, danmakuBounds(view), autoH);
+      }
+      listeners = bindDanmakuDrag(view, onMove, onUp);
+      h.addEventListener("pointerdown", onDown);
+      view.cleanups.push(function () {
+        h.removeEventListener("pointerdown", onDown);
+        listeners.unbind();
+      });
+    });
+  }
+  // 主播的页面内悬浮框：按住面板标题栏可拖动整个悬浮框。
+  function attachDanmakuDrag(view, target) {
+    var head = view.head;
+    head.classList.add("dm-drag");
+    var dragging = null;
+    var listeners = null;
+    function onDown(ev) {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      if (dragging) return;
+      if (ev.target && ev.target.tagName === "BUTTON") return;
+      var rect = target.getBoundingClientRect();
+      dragging = { dx: ev.clientX - rect.left, dy: ev.clientY - rect.top };
+      try { head.setPointerCapture(ev.pointerId); } catch (_) {}
+      listeners.bind();
+      if (ev.preventDefault) ev.preventDefault();
+    }
+    function onMove(ev) {
+      if (!dragging) return;
+      var rect = target.getBoundingClientRect();
+      var maxX = Math.max(0, window.innerWidth - rect.width);
+      var maxY = Math.max(0, window.innerHeight - rect.height);
+      target.style.left = Math.min(maxX, Math.max(0, ev.clientX - dragging.dx)) + "px";
+      target.style.top = Math.min(maxY, Math.max(0, ev.clientY - dragging.dy)) + "px";
+      target.style.right = "auto";
+      target.style.bottom = "auto";
+    }
+    function onUp(ev) {
+      if (!dragging) return;
+      dragging = null;
+      listeners.unbind();
+      try { head.releasePointerCapture(ev.pointerId); } catch (_) {}
+    }
+    listeners = bindDanmakuDrag(view, onMove, onUp);
+    head.addEventListener("pointerdown", onDown);
+    view.cleanups.push(function () {
+      head.removeEventListener("pointerdown", onDown);
+      listeners.unbind();
+    });
+  }
+  function observeDanmakuContainer(view) {
+    var win = view.doc.defaultView || window;
+    var RO = win.ResizeObserver || window.ResizeObserver;
+    if (typeof RO !== "function") return;
+    try {
+      view.ro = new RO(function () { if (!view.dragging) layoutDanmakuView(view); });
+      // 必须观察边框盒：停靠时面板伸缩会改展示区的内边距，内容盒变化不应再触发重排。
+      try { view.ro.observe(view.container, { box: "border-box" }); }
+      catch (_) { view.ro.observe(view.container); }
+    } catch (_) { view.ro = null; }
+  }
+  function danmakuMsgEl(doc, it) {
+    var self = !!(it.from && it.from === screenPeerId);
+    var row = doc.createElement("div");
+    row.className = "dm-msg" + (self ? " self" : "");
+    if (it.role === "host") {
+      var tag = doc.createElement("span");
+      tag.className = "dm-tag";
+      tag.textContent = "主播";
+      row.appendChild(tag);
+    }
+    var n = doc.createElement("span");
+    n.className = "dm-nick";
+    n.textContent = self ? "我" : (it.nick || "访客");
+    var t = doc.createElement("span");
+    t.className = "dm-text";
+    t.textContent = it.text;
+    row.title = fmtTime(it.ts);
+    row.appendChild(n);
+    row.appendChild(t);
+    return row;
+  }
+  function renderDanmakuView(view) {
+    if (!view || !view.root) return;
+    view.root.className = "dm-panel dm-" + view.mode;
+    var list = view.list;
+    var stick = danmaku.stick || list.scrollTop + list.clientHeight >= list.scrollHeight - 24;
+    while (list.firstChild) list.removeChild(list.firstChild);
+    var items = danmaku.items;
+    view.empty.style.display = items.length ? "none" : "";
+    for (var i = 0; i < items.length; i++) list.appendChild(danmakuMsgEl(view.doc, items[i]));
+    if (stick) list.scrollTop = list.scrollHeight;
+    view.hint.textContent = danmaku.hint || "";
+    danmaku.stick = false;
+  }
+  function destroyDanmakuView(view) {
+    if (!view) return;
+    if (view.ro) { try { view.ro.disconnect(); } catch (_) {} view.ro = null; }
+    for (var i = 0; i < view.cleanups.length; i++) { try { view.cleanups[i](); } catch (_) {} }
+    view.cleanups = [];
+    if (view.root && view.root.parentNode) view.root.parentNode.removeChild(view.root);
+  }
+  function buildDanmakuView(s) {
+    var doc = s.doc;
+    ensureDanmakuStyle(doc);
+    var root = doc.createElement("div");
+    root.className = "dm-panel dm-" + s.mode;
+    var inner = doc.createElement("div");
+    inner.className = "dm-inner";
+    var head = doc.createElement("div");
+    head.className = "dm-head";
+    var title = doc.createElement("h2");
+    title.textContent = "直播互动";
+    var spacer = doc.createElement("span");
+    spacer.className = "dm-spacer";
+    var close = doc.createElement("button");
+    close.type = "button";
+    close.className = "dm-icon";
+    close.textContent = "✕";
+    close.title = "关闭弹幕";
+    close.setAttribute("aria-label", "关闭弹幕");
+    head.appendChild(title); head.appendChild(spacer); head.appendChild(close);
+    var body = doc.createElement("div");
+    body.className = "dm-body";
+    var empty = doc.createElement("div");
+    empty.className = "dm-empty";
+    empty.textContent = "展示本场直播弹幕评论等互动消息";
+    var list = doc.createElement("div");
+    list.className = "dm-msgs";
+    body.appendChild(empty); body.appendChild(list);
+    var foot = doc.createElement("div");
+    foot.className = "dm-input";
+    var input = doc.createElement("input");
+    input.type = "text";
+    input.placeholder = "请输入文字";
+    input.maxLength = danmakuLib.DANMAKU_TEXT_MAX;
+    input.setAttribute("aria-label", "弹幕输入框");
+    var send = doc.createElement("button");
+    send.type = "button";
+    send.textContent = "发送";
+    foot.appendChild(input); foot.appendChild(send);
+    var hint = doc.createElement("div");
+    hint.className = "dm-hint";
+    inner.appendChild(head); inner.appendChild(body); inner.appendChild(foot); inner.appendChild(hint);
+    root.appendChild(inner);
+    var view = {
+      key: s.key, mode: s.mode, doc: doc, container: s.container, root: root, head: head,
+      list: list, empty: empty, input: input, hint: hint, rect: null, ro: null, dragging: false, cleanups: []
+    };
+    close.onclick = function () { setDanmakuOpen(false); };
+    function submit() {
+      var text = input.value.trim();
+      if (!text) return;
+      if (!sendDanmaku(text)) { showDanmakuHint("连接已断开，弹幕未发送"); return; }
+      input.value = "";
+      danmaku.stick = true;
+    }
+    send.onclick = submit;
+    input.addEventListener("keydown", function (e) {
+      if (e.isComposing) return;
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit(); }
+    });
+    if (s.mode !== "fill") attachDanmakuResize(view);
+    if (s.drag) attachDanmakuDrag(view, s.drag);
+    s.container.appendChild(root);
+    layoutDanmakuView(view);
+    observeDanmakuContainer(view);
+    return view;
+  }
+  function showDanmakuHint(text) {
+    danmaku.hint = text || "";
+    if (danmaku.hintTimer) { clearTimeout(danmaku.hintTimer); danmaku.hintTimer = null; }
+    if (danmaku.hint) {
+      danmaku.hintTimer = setTimeout(function () {
+        danmaku.hint = "";
+        danmaku.hintTimer = null;
+        if (danmaku.view) renderDanmakuView(danmaku.view);
+      }, 4000);
+    }
+    if (danmaku.view) renderDanmakuView(danmaku.view);
+  }
+  function sendDanmaku(text) {
+    var sid = currentScreenSessionId();
+    if (!ws || ws.readyState !== 1 || !sid) return false;
+    try {
+      ws.send(JSON.stringify({ type: "danmaku_send", sessionId: sid, text: text }));
+      return true;
+    } catch (_) { return false; }
+  }
+  function onDanmakuHistory(m) {
+    if (!danmakuLib || !m || !currentScreenSessionId() || m.sessionId !== currentScreenSessionId()) return;
+    danmaku.items = danmakuLib.trimDanmakuItems(m.items);
+    danmaku.stick = true;
+    danmaku.dirty = true;
+    if (danmaku.view) renderDanmakuView(danmaku.view);
+  }
+  function onDanmakuMsg(m) {
+    if (!danmakuLib || !m || !currentScreenSessionId() || m.sessionId !== currentScreenSessionId()) return;
+    if (typeof m.text !== "string" || !m.text) return;
+    danmaku.items = danmakuLib.trimDanmakuItems(danmaku.items.concat([{ from: m.from, nick: m.nick, role: m.role, text: m.text, ts: m.ts }]));
+    danmaku.dirty = true;
+    if (danmaku.view) renderDanmakuView(danmaku.view);
+  }
+  function onDanmakuError(m) {
+    if (!danmakuLib) return;
+    showDanmakuHint(m && m.text ? String(m.text) : "弹幕发送失败");
+  }
+  // 主播悬浮框：用户直接关掉画中画窗口等同于关闭弹幕。
+  function onHostPipPageHide() {
+    danmaku.hostPip = null;
+    danmaku.open = false;
+    syncDanmakuUi();
+  }
+  function closeHostDanmakuWindow() {
+    var w = danmaku.hostPip;
+    danmaku.hostPip = null;
+    if (w) {
+      try { w.removeEventListener("pagehide", onHostPipPageHide); } catch (_) {}
+      try { w.close(); } catch (_) {}
+    }
+    var f = danmaku.hostFloat;
+    danmaku.hostFloat = null;
+    if (f && f.parentNode) f.parentNode.removeChild(f);
+  }
+  function openHostCssFloat() {
+    if (danmaku.hostFloat || danmaku.hostPip) return;
+    var w = document.createElement("div");
+    w.id = "danmakufloatwin";
+    w.className = "open";
+    document.body.appendChild(w);
+    danmaku.hostFloat = w;
+    syncDanmakuUi();
+  }
+  function openHostDanmakuWindow() {
+    if (danmaku.hostPip || danmaku.hostFloat) return;
+    if (!window.documentPictureInPicture || typeof window.documentPictureInPicture.requestWindow !== "function") {
+      openHostCssFloat();
+      return;
+    }
+    var request;
+    try { request = window.documentPictureInPicture.requestWindow({ width: 360, height: 460 }); }
+    catch (_) { openHostCssFloat(); return; }
+    Promise.resolve(request).then(function (pipWin) {
+      if (!danmaku.open || screenShare.role !== "host") { try { pipWin.close(); } catch (_) {} return; }
+      closeHostDanmakuWindow();
+      var doc = pipWin.document;
+      doc.title = "直播互动";
+      var meta = doc.createElement("meta");
+      meta.setAttribute("charset", "utf-8");
+      doc.head.appendChild(meta);
+      var style = doc.createElement("style");
+      style.textContent = "html,body{margin:0;height:100%;background:#14161a;overflow:hidden}";
+      doc.head.appendChild(style);
+      danmaku.hostPip = pipWin;
+      pipWin.addEventListener("pagehide", onHostPipPageHide);
+      syncDanmakuUi();
+    }).catch(function () {
+      if (!danmaku.open || screenShare.role !== "host") return;
+      openHostCssFloat();
+      screenShare.localHint = "无法打开画中画悬浮窗，已改为页面内悬浮窗（可拖拽、可调整大小）";
+      renderScreenUi();
+    });
+  }
+  function updateDanmakuButtons() {
+    var role = danmakuLib ? danmakuRole() : null;
+    var on = !!danmaku.open;
+    var btn = $("screendanmaku");
+    if (btn) {
+      btn.style.display = role ? "" : "none";
+      btn.className = on ? "dm-on" : "";
+      btn.title = on ? "关闭弹幕聊天区" : "打开弹幕聊天区";
+    }
+    var vbtn = $("screenviewdanmaku");
+    if (vbtn) {
+      vbtn.className = on ? "dm-on" : "";
+      vbtn.title = on ? "关闭弹幕聊天区" : "打开弹幕聊天区";
+    }
+    if (screenShare.pipDanmakuBtn) screenShare.pipDanmakuBtn.className = on ? "dm-on" : "";
+    if (screenShare.floatDanmakuBtn) screenShare.floatDanmakuBtn.className = on ? "dm-on" : "";
+  }
+  // 每次界面状态变化都会走到这里（renderScreenUi 末尾）；只有列表变脏时才重建 DOM。
+  function syncDanmakuUi() {
+    updateDanmakuButtons();
+    if (!danmakuLib) return;
+    var sid = currentScreenSessionId();
+    if (danmaku.sessionId !== sid) {
+      // 换场或散场：弹幕默认关闭，历史清空，下一场共享不继承上一场的弹幕。
+      danmaku.sessionId = sid;
+      danmaku.open = false;
+      danmaku.items = [];
+      danmaku.hint = "";
+      danmaku.stick = true;
+      danmaku.dirty = true;
+      closeHostDanmakuWindow();
+    }
+    var want = danmaku.open ? danmakuSurface() : null;
+    var cur = danmaku.view;
+    if (cur && (!want || cur.key !== want.key || cur.container !== want.container)) {
+      destroyDanmakuView(cur);
+      danmaku.view = null;
+      cur = null;
+    }
+    if (want && !cur) {
+      danmaku.view = buildDanmakuView(want);
+      danmaku.stick = true;
+      danmaku.dirty = true;
+    }
+    if (danmaku.view && danmaku.dirty) {
+      danmaku.dirty = false;
+      renderDanmakuView(danmaku.view);
+    }
+    applyDanmakuDock();
+  }
+  function setDanmakuOpen(open) {
+    if (!danmakuLib) return;
+    var role = danmakuRole();
+    open = !!open && !!role;
+    if (open === danmaku.open) { syncDanmakuUi(); return; }
+    danmaku.open = open;
+    if (open) {
+      danmaku.hint = "";
+      danmaku.stick = true;
+      danmaku.dirty = true;
+      if (role === "host") openHostDanmakuWindow();
+    } else {
+      closeHostDanmakuWindow();
+    }
+    syncDanmakuUi();
+  }
+  // 散场 / 停止观看 / 停止共享 / 离开房间 / 断线：弹幕回到默认的关闭状态并清空。
+  function resetDanmaku() {
+    danmaku.open = false;
+    danmaku.sessionId = null;
+    danmaku.items = [];
+    danmaku.hint = "";
+    danmaku.stick = true;
+    danmaku.dirty = true;
+    if (danmaku.hintTimer) { clearTimeout(danmaku.hintTimer); danmaku.hintTimer = null; }
+    closeHostDanmakuWindow();
+    if (danmaku.view) { destroyDanmakuView(danmaku.view); danmaku.view = null; }
+    applyDanmakuDock();
+    updateDanmakuButtons();
+  }
+
   $("screenstart").onclick = startScreenSharing;
   $("screenwatch").onclick = watchScreen;
   $("screenstop").onclick = function () { stopScreenSharing(true); };
@@ -2948,6 +3586,8 @@ if (imagesEnabled) {
   $("screenviewstop").onclick = stopWatching;
   $("screenfullscreen").onclick = requestScreenFullscreen;
   $("screenfloat").onclick = toggleScreenFloat;
+  $("screendanmaku").onclick = function () { setDanmakuOpen(!danmaku.open); };
+  $("screenviewdanmaku").onclick = function () { setDanmakuOpen(!danmaku.open); };
   document.addEventListener("fullscreenchange", function () { renderScreenUi(); });
   renderScreenUi();
 
